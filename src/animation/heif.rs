@@ -365,7 +365,7 @@ impl HeifSource {
 
         let mut out = Vec::with_capacity(3);
         match format.color_family() {
-            vapoursynth4_rs::ColorFamily::RGB => {
+            crate::pixel::ColorFamily::Rgb => {
                 // A planar rgb sample arrives as three full resolution planes,
                 // one per channel, in the order the frame holds them.
                 for plane in [planes.r.as_ref(), planes.g.as_ref(), planes.b.as_ref()] {
@@ -380,7 +380,7 @@ impl HeifSource {
                     image_error("decode", &self.path, "the sample holds no colour plane")
                 })?;
                 out.push(crop_plane(luma, self.geometry, width, height, 0, 0)?);
-                if !matches!(family, vapoursynth4_rs::ColorFamily::Gray) {
+                if !matches!(family, crate::pixel::ColorFamily::Gray) {
                     let (sub_w, sub_h) = subsampling(format);
                     let chroma_width = width.div_ceil(sub_w);
                     let chroma_height = height.div_ceil(sub_h);

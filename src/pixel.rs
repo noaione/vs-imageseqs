@@ -1,16 +1,29 @@
+use crate::{
+    decoder::PlaneRows,
+    error::{ImgSeqError, Result},
+    layout::{ColorType, Orientation},
+};
 use std::{
     ops::Range,
     ptr::copy_nonoverlapping,
     slice,
     time::{Duration, Instant},
 };
-use vapoursynth4_rs::frame::{VideoFrame, VideoFrameMut};
-use vapoursynth4_rs::{ColorFamily, SampleType};
 
-use crate::{
-    error::{ImgSeqError, Result},
-    layout::{ColorType, Orientation},
-};
+/// Colour model of a pixel format.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ColorFamily {
+    Gray,
+    Rgb,
+    Yuv,
+}
+
+/// Sample storage type of a pixel format.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum SampleType {
+    Integer,
+    Float,
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PixelFormat {
     Gray8,
@@ -161,7 +174,7 @@ impl PixelFormat {
             | Self::Rgb14
             | Self::Rgb15
             | Self::Rgb16
-            | Self::Rgb32F => ColorFamily::RGB,
+            | Self::Rgb32F => ColorFamily::Rgb,
             Self::Yuv420P8
             | Self::Yuv420P10
             | Self::Yuv422P8
@@ -176,7 +189,7 @@ impl PixelFormat {
             | Self::Yuv444P14
             | Self::Yuv420P16
             | Self::Yuv422P16
-            | Self::Yuv444P16 => ColorFamily::YUV,
+            | Self::Yuv444P16 => ColorFamily::Yuv,
         }
     }
 
@@ -650,8 +663,8 @@ struct FrameDepth {
     maximum: u16,
 }
 
-/// Reads the depth a frame declares and checks it against the samples the
-/// decoder returned.
+/// Reads the depth a target format declares and checks it against the samples
+/// the decoder returned.
 ///
 /// Every interleaved source hands its samples scaled to the whole word they are
 /// stored in: `image` decodes a ten bit file into two byte samples holding the
@@ -671,19 +684,17 @@ struct FrameDepth {
 ///
 /// The two word sizes are checked to agree first, because every write moves
 /// whole samples of the decoder's width into the frame's.
-fn frame_depth<S>(frame: &VideoFrame<S>, source: PixelFormat) -> Result<FrameDepth> {
+fn frame_depth(target_format: PixelFormat, source: PixelFormat) -> Result<FrameDepth> {
     let word_bytes = source.bytes_per_sample();
-    let format = frame.get_video_format();
-    let frame_bytes = usize::try_from(format.bytes_per_sample)
-        .map_err(|_| ImgSeqError::new("VapourSynth returned a negative sample size"))?;
+    let frame_bytes = target_format.bytes_per_sample();
     if frame_bytes != word_bytes {
         return Err(ImgSeqError::new(format!(
             "the frame holds {frame_bytes} byte samples, but the decoder returned {word_bytes} byte samples"
         )));
     }
     let word_bits = u32::try_from(word_bytes * 8).expect("a sample is at most four bytes");
-    let frame_bits = u32::try_from(format.bits_per_sample)
-        .map_err(|_| ImgSeqError::new("VapourSynth returned a negative sample depth"))?;
+    let frame_bits = u32::try_from(target_format.bits_per_sample())
+        .map_err(|_| ImgSeqError::new("target format returned a negative sample depth"))?;
     if frame_bits > word_bits {
         return Err(ImgSeqError::new(format!(
             "the frame declares {frame_bits} bit samples, but the decoder returned {word_bits} bit samples"
@@ -838,37 +849,84 @@ impl PlaneTarget {
     }
 }
 
-/// Plane `index` of `frame`, checked to hold `rows` rows of `row_bytes` bytes.
+/// Plane `index` of `planes`, checked to hold `rows` rows of `row_bytes` bytes.
 ///
 /// Every write path needs the same two facts checked, and the checks are the
 /// only way either can fail once the decoder buffer is known to be the right
 /// size.
-fn plane_target(
-    frame: &mut VideoFrameMut,
+fn validate_plane(
+    plane: &mut PlaneRows<'_>,
     index: usize,
     row_bytes: usize,
     rows: usize,
 ) -> Result<PlaneTarget> {
-    let plane = i32::try_from(index).expect("the plane count fits in i32");
-    let stride = frame.stride(plane);
-    let destination = frame.plane_mut(plane);
-    if destination.is_null() {
+    let stride = isize::try_from(plane.stride)
+        .map_err(|_| ImgSeqError::new(format!("plane {index} stride does not fit")))?;
+    if plane.stride < row_bytes {
         return Err(ImgSeqError::new(format!(
-            "VapourSynth returned a null pointer for plane {index}"
+            "destination plane {index} stride {} is smaller than row size {row_bytes}",
+            plane.stride
         )));
     }
-    if stride < row_bytes as isize {
+    let needed = if rows == 0 {
+        0
+    } else {
+        (rows - 1)
+            .checked_mul(plane.stride)
+            .and_then(|offset| offset.checked_add(row_bytes))
+            .ok_or_else(|| ImgSeqError::new("destination plane size overflows"))?
+    };
+    if plane.bytes.len() < needed {
         return Err(ImgSeqError::new(format!(
-            "VapourSynth plane {index} stride {stride} is smaller than row size {row_bytes}"
+            "destination plane {index} has {} bytes, expected at least {needed}",
+            plane.bytes.len()
         )));
     }
 
     Ok(PlaneTarget {
-        destination,
+        destination: plane.bytes.as_mut_ptr(),
         stride,
         row_bytes,
         rows,
     })
+}
+
+fn plane_target(
+    planes: &mut [PlaneRows<'_>],
+    index: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Result<PlaneTarget> {
+    let Some(plane) = planes.get_mut(index) else {
+        return Err(ImgSeqError::new(format!(
+            "missing destination plane {index}"
+        )));
+    };
+    validate_plane(plane, index, row_bytes, rows)
+}
+
+fn plane_targets<const N: usize>(
+    planes: &mut [PlaneRows<'_>],
+    count: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Result<[Option<PlaneTarget>; N]> {
+    if planes.len() < count {
+        return Err(ImgSeqError::new(format!(
+            "expected {count} destination planes, got {}",
+            planes.len()
+        )));
+    }
+    let mut targets = [None; N];
+    for (index, (plane, slot)) in planes
+        .iter_mut()
+        .take(count)
+        .zip(targets.iter_mut())
+        .enumerate()
+    {
+        *slot = Some(validate_plane(plane, index, row_bytes, rows)?);
+    }
+    Ok(targets)
 }
 
 /// Samples per side of the square blocks a transformed write is walked in.
@@ -1016,7 +1074,7 @@ fn write_channel<T: Sample, const CHANNELS: usize, const CHANNEL: usize>(
 /// and writes every channel of it, which is the same destination traffic for a
 /// third of the reads and a third of the loop.
 fn write_transposed_planes<T: Sample, const CHANNELS: usize>(
-    frame: &mut VideoFrameMut,
+    target: &mut [PlaneRows<'_>],
     layout: &ImageLayout,
     planes: usize,
     plane_row_bytes: usize,
@@ -1026,10 +1084,8 @@ fn write_transposed_planes<T: Sample, const CHANNELS: usize>(
 ) -> Result<()> {
     let output_width = plane_row_bytes / T::SIZE;
     let (_, output_height) = transform.output_size(layout.width, layout.height);
-    let mut targets: [Option<PlaneTarget>; 3] = [None; 3];
-    for (plane, target) in targets.iter_mut().enumerate().take(planes) {
-        *target = Some(plane_target(frame, plane, plane_row_bytes, output_height)?);
-    }
+    let targets: [Option<PlaneTarget>; 3] =
+        plane_targets(target, planes, plane_row_bytes, output_height)?;
 
     let group_bytes = CHANNELS * T::SIZE;
     let sample_bytes = T::SIZE;
@@ -1065,7 +1121,7 @@ fn write_transposed_planes<T: Sample, const CHANNELS: usize>(
 }
 
 fn write_planes<T: Sample, const CHANNELS: usize>(
-    frame: &mut VideoFrameMut,
+    target: &mut [PlaneRows<'_>],
     layout: &ImageLayout,
     planes: usize,
     pixels: &[u8],
@@ -1081,7 +1137,7 @@ fn write_planes<T: Sample, const CHANNELS: usize>(
     // of its own, one walk fills all of them instead.
     if transform.transposes() && planes == CHANNELS && matches!(planes, 2 | 3) {
         return write_transposed_planes::<T, CHANNELS>(
-            frame,
+            target,
             layout,
             planes,
             plane_row_bytes,
@@ -1097,7 +1153,7 @@ fn write_planes<T: Sample, const CHANNELS: usize>(
     // reverse the destination row, which the same walk does.
     if !transform.transposes() && shift == 0 && planes > 0 && matches!(T::SIZE, 1 | 2) {
         return write_interleaved::<T, CHANNELS>(
-            frame,
+            target,
             layout,
             planes,
             pixels,
@@ -1107,11 +1163,11 @@ fn write_planes<T: Sample, const CHANNELS: usize>(
         );
     }
     for plane in 0..planes {
-        let target = plane_target(frame, plane, plane_row_bytes, output_height)?;
+        let plane_target = plane_target(target, plane, plane_row_bytes, output_height)?;
         match plane {
-            0 => write_channel::<T, CHANNELS, 0>(target, pixels, layout, transform, shift),
-            1 => write_channel::<T, CHANNELS, 1>(target, pixels, layout, transform, shift),
-            _ => write_channel::<T, CHANNELS, 2>(target, pixels, layout, transform, shift),
+            0 => write_channel::<T, CHANNELS, 0>(plane_target, pixels, layout, transform, shift),
+            1 => write_channel::<T, CHANNELS, 1>(plane_target, pixels, layout, transform, shift),
+            _ => write_channel::<T, CHANNELS, 2>(plane_target, pixels, layout, transform, shift),
         }
     }
 
@@ -1126,7 +1182,7 @@ fn write_planes<T: Sample, const CHANNELS: usize>(
 /// which is how a call that hands out no alpha drops the fourth channel
 /// without a second read.
 fn write_interleaved<T: Sample, const CHANNELS: usize>(
-    frame: &mut VideoFrameMut,
+    target: &mut [PlaneRows<'_>],
     layout: &ImageLayout,
     planes: usize,
     pixels: &[u8],
@@ -1134,10 +1190,8 @@ fn write_interleaved<T: Sample, const CHANNELS: usize>(
     plane_row_bytes: usize,
     output_height: usize,
 ) -> Result<()> {
-    let mut targets = [None; 4];
-    for (index, slot) in targets.iter_mut().take(planes).enumerate() {
-        *slot = Some(plane_target(frame, index, plane_row_bytes, output_height)?);
-    }
+    let targets: [Option<PlaneTarget>; 4] =
+        plane_targets(target, planes, plane_row_bytes, output_height)?;
     for row in 0..output_height {
         let source_row = if transform.flip_y {
             output_height - 1 - row
@@ -1186,15 +1240,16 @@ fn planes_to_write(frame_planes: i32, channels: usize) -> Result<usize> {
     Ok(planes)
 }
 
-/// Convert one interleaved decoded image directly into the VapourSynth planes.
+/// Convert one interleaved decoded image directly into the destination planes.
 ///
 /// The frame holds what `transform` produces, so an orientation that transposes
 /// the picture is written into a frame that is as tall as the image is wide.
-/// The frame's own depth decides whether the samples are written as they were
-/// decoded or moved down out of the word they were scaled into; see
+/// The target format's own depth decides whether the samples are written as they
+/// were decoded or moved down out of the word they were scaled into; see
 /// [`frame_depth`].
 pub fn write_planar(
-    frame: &mut VideoFrameMut,
+    target: &mut [PlaneRows<'_>],
+    target_format: PixelFormat,
     color_type: ColorType,
     width: u32,
     height: u32,
@@ -1202,22 +1257,24 @@ pub fn write_planar(
     transform: Transform,
 ) -> Result<WriteTimings> {
     let layout = image_layout(color_type, width, height, pixels)?;
-    let planes = planes_to_write(frame.get_video_format().num_planes, layout.channels)?;
-    let shift = frame_depth(frame, layout.format)?.shift;
+    let frame_planes =
+        i32::try_from(target_format.plane_count()).expect("pixel format plane count fits in i32");
+    let planes = planes_to_write(frame_planes, layout.channels)?;
+    let shift = frame_depth(target_format, layout.format)?.shift;
     let started = Instant::now();
     match (layout.format.bytes_per_sample(), layout.channels) {
-        (1, 1) => write_planes::<u8, 1>(frame, &layout, planes, pixels, transform, shift)?,
-        (1, 2) => write_planes::<u8, 2>(frame, &layout, planes, pixels, transform, shift)?,
-        (1, 3) => write_planes::<u8, 3>(frame, &layout, planes, pixels, transform, shift)?,
-        (1, 4) => write_planes::<u8, 4>(frame, &layout, planes, pixels, transform, shift)?,
-        (2, 1) => write_planes::<u16, 1>(frame, &layout, planes, pixels, transform, shift)?,
-        (2, 2) => write_planes::<u16, 2>(frame, &layout, planes, pixels, transform, shift)?,
-        (2, 3) => write_planes::<u16, 3>(frame, &layout, planes, pixels, transform, shift)?,
-        (2, 4) => write_planes::<u16, 4>(frame, &layout, planes, pixels, transform, shift)?,
-        (4, 3) => write_planes::<f32, 3>(frame, &layout, planes, pixels, transform, shift)?,
-        (4, 4) => write_planes::<f32, 4>(frame, &layout, planes, pixels, transform, shift)?,
-        (4, 2) => write_planes::<f32, 2>(frame, &layout, planes, pixels, transform, shift)?,
-        (4, 1) => write_planes::<f32, 1>(frame, &layout, planes, pixels, transform, shift)?,
+        (1, 1) => write_planes::<u8, 1>(target, &layout, planes, pixels, transform, shift)?,
+        (1, 2) => write_planes::<u8, 2>(target, &layout, planes, pixels, transform, shift)?,
+        (1, 3) => write_planes::<u8, 3>(target, &layout, planes, pixels, transform, shift)?,
+        (1, 4) => write_planes::<u8, 4>(target, &layout, planes, pixels, transform, shift)?,
+        (2, 1) => write_planes::<u16, 1>(target, &layout, planes, pixels, transform, shift)?,
+        (2, 2) => write_planes::<u16, 2>(target, &layout, planes, pixels, transform, shift)?,
+        (2, 3) => write_planes::<u16, 3>(target, &layout, planes, pixels, transform, shift)?,
+        (2, 4) => write_planes::<u16, 4>(target, &layout, planes, pixels, transform, shift)?,
+        (4, 3) => write_planes::<f32, 3>(target, &layout, planes, pixels, transform, shift)?,
+        (4, 4) => write_planes::<f32, 4>(target, &layout, planes, pixels, transform, shift)?,
+        (4, 2) => write_planes::<f32, 2>(target, &layout, planes, pixels, transform, shift)?,
+        (4, 1) => write_planes::<f32, 1>(target, &layout, planes, pixels, transform, shift)?,
         (bytes_per_sample, channels) => {
             return Err(ImgSeqError::new(format!(
                 "unsupported sample size {bytes_per_sample} with {channels} channels"
@@ -1230,7 +1287,7 @@ pub fn write_planar(
     })
 }
 
-/// Copy decoded planes into the VapourSynth planes they belong in.
+/// Copy decoded planes into the destination planes they belong in.
 ///
 /// Unlike [`write_planar`] the source already has the plane layout, so a
 /// transform-free write only moves whole rows around the frame padding, which is
@@ -1245,7 +1302,7 @@ pub fn write_planar(
 /// shape the frame asks for, which means the decoder's strides and its header
 /// disagree.
 pub fn write_decoded_planes(
-    frame: &mut VideoFrameMut,
+    target: &mut [PlaneRows<'_>],
     format: PixelFormat,
     width: u32,
     height: u32,
@@ -1256,9 +1313,9 @@ pub fn write_decoded_planes(
     // so that a transformed plane moves whole samples instead of calling a copy
     // routine once per sample for it.
     match format.bytes_per_sample() {
-        1 => write_sample_planes::<u8>(frame, format, width, height, &planes, transform),
-        2 => write_sample_planes::<u16>(frame, format, width, height, &planes, transform),
-        4 => write_sample_planes::<f32>(frame, format, width, height, &planes, transform),
+        1 => write_sample_planes::<u8>(target, format, width, height, &planes, transform),
+        2 => write_sample_planes::<u16>(target, format, width, height, &planes, transform),
+        4 => write_sample_planes::<f32>(target, format, width, height, &planes, transform),
         bytes_per_sample => Err(ImgSeqError::new(format!(
             "unsupported sample size {bytes_per_sample} for {}",
             format.name()
@@ -1302,7 +1359,7 @@ impl PlaneSource<'_> {
 }
 
 fn write_sample_planes<T: Sample>(
-    frame: &mut VideoFrameMut,
+    target: &mut [PlaneRows<'_>],
     format: PixelFormat,
     width: u32,
     height: u32,
@@ -1414,7 +1471,7 @@ fn write_sample_planes<T: Sample>(
             )));
         }
 
-        let target = plane_target(frame, index, row_bytes, frame_height)?;
+        let plane_target = plane_target(target, index, row_bytes, frame_height)?;
 
         // Every transform that does not transpose reads the buffer along the row
         // it is writing, so whole rows move at once: a mirror only decides which
@@ -1435,7 +1492,7 @@ fn write_sample_planes<T: Sample>(
                 // Safety: `plane_target` checked the plane against these rows,
                 // so every active row fits in it.
                 let destination =
-                    unsafe { slice::from_raw_parts_mut(target.row_start(row), row_bytes) };
+                    unsafe { slice::from_raw_parts_mut(plane_target.row_start(row), row_bytes) };
                 destination.copy_from_slice(source);
                 if transform.flip_x {
                     reverse_samples(destination, sample_bytes);
@@ -1451,7 +1508,7 @@ fn write_sample_planes<T: Sample>(
         for_each_block(frame_width, frame_height, |row, columns| {
             // The plane was checked against these rows, so every active row of
             // it fits and `row_bytes` is a whole number of samples.
-            let destination = target.row_start(row);
+            let destination = plane_target.row_start(row);
             for column in columns {
                 let (x, y) = transform.source_of(column, row, frame_width, frame_height);
                 let from = y * decoded_row + x * sample_bytes;
@@ -1491,7 +1548,7 @@ fn fill_plane<T: Sample>(target: PlaneTarget, value: T) {
 /// alpha clip is opaque everywhere. `width` and `height` are the size of the
 /// frame, which a rotation may have swapped relative to the file.
 pub fn write_opaque_alpha(
-    frame: &mut VideoFrameMut,
+    target: &mut [PlaneRows<'_>],
     format: PixelFormat,
     width: u32,
     height: u32,
@@ -1503,12 +1560,12 @@ pub fn write_opaque_alpha(
     let row_bytes = width
         .checked_mul(format.bytes_per_sample())
         .ok_or_else(|| ImgSeqError::new("image plane row is too large"))?;
-    let target = plane_target(frame, 0, row_bytes, height)?;
+    let plane_target = plane_target(target, 0, row_bytes, height)?;
     let started = Instant::now();
     match format.bytes_per_sample() {
-        1 => fill_plane::<u8>(target, u8::MAX),
-        2 => fill_plane::<u16>(target, format.integer_max()),
-        4 => fill_plane::<f32>(target, 1.0),
+        1 => fill_plane::<u8>(plane_target, u8::MAX),
+        2 => fill_plane::<u16>(plane_target, format.integer_max()),
+        4 => fill_plane::<f32>(plane_target, 1.0),
         bytes => {
             return Err(ImgSeqError::new(format!(
                 "unsupported alpha sample size {bytes}"
@@ -1521,15 +1578,16 @@ pub fn write_opaque_alpha(
     })
 }
 
-/// Write the alpha channel of one decoded image into a gray VapourSynth frame.
+/// Write the alpha channel of one decoded image into a gray destination plane.
 ///
 /// Sources without an alpha channel produce an opaque plane, so an alpha clip
 /// always has a meaningful value for every frame. The plane is transformed the
 /// same way the colour plane is, which is what keeps the two aligned, and it is
-/// written at the frame's own depth: a ten bit alpha clip holds the sample
-/// itself, and its opaque fill is 1023.
+/// written at the target format's own depth: a ten bit alpha clip holds the
+/// sample itself, and its opaque fill is 1023.
 pub fn write_alpha(
-    frame: &mut VideoFrameMut,
+    target: &mut [PlaneRows<'_>],
+    target_format: PixelFormat,
     color_type: ColorType,
     width: u32,
     height: u32,
@@ -1537,30 +1595,30 @@ pub fn write_alpha(
     transform: Transform,
 ) -> Result<WriteTimings> {
     let layout = image_layout(color_type, width, height, pixels)?;
-    let depth = frame_depth(frame, layout.format)?;
+    let depth = frame_depth(target_format, layout.format)?;
     let started = Instant::now();
     match (layout.format.bytes_per_sample(), alpha_channel(color_type)) {
         (1, Some(1)) => {
-            write_alpha_plane::<u8, 2, 1>(frame, &layout, pixels, transform, depth.shift)?;
+            write_alpha_plane::<u8, 2, 1>(target, &layout, pixels, transform, depth.shift)?;
         }
         (2, Some(1)) => {
-            write_alpha_plane::<u16, 2, 1>(frame, &layout, pixels, transform, depth.shift)?;
+            write_alpha_plane::<u16, 2, 1>(target, &layout, pixels, transform, depth.shift)?;
         }
         (1, Some(3)) => {
-            write_alpha_plane::<u8, 4, 3>(frame, &layout, pixels, transform, depth.shift)?;
+            write_alpha_plane::<u8, 4, 3>(target, &layout, pixels, transform, depth.shift)?;
         }
         (2, Some(3)) => {
-            write_alpha_plane::<u16, 4, 3>(frame, &layout, pixels, transform, depth.shift)?;
+            write_alpha_plane::<u16, 4, 3>(target, &layout, pixels, transform, depth.shift)?;
         }
         (4, Some(3)) => {
-            write_alpha_plane::<f32, 4, 3>(frame, &layout, pixels, transform, depth.shift)?;
+            write_alpha_plane::<f32, 4, 3>(target, &layout, pixels, transform, depth.shift)?;
         }
         (4, Some(1)) => {
-            write_alpha_plane::<f32, 2, 1>(frame, &layout, pixels, transform, depth.shift)?;
+            write_alpha_plane::<f32, 2, 1>(target, &layout, pixels, transform, depth.shift)?;
         }
-        (1, None) => fill_alpha_plane::<u8>(frame, &layout, transform, u8::MAX)?,
-        (2, None) => fill_alpha_plane::<u16>(frame, &layout, transform, depth.maximum)?,
-        (4, None) => fill_alpha_plane::<f32>(frame, &layout, transform, 1.0)?,
+        (1, None) => fill_alpha_plane::<u8>(target, &layout, transform, u8::MAX)?,
+        (2, None) => fill_alpha_plane::<u16>(target, &layout, transform, depth.maximum)?,
+        (4, None) => fill_alpha_plane::<f32>(target, &layout, transform, 1.0)?,
         (bytes_per_sample, channel) => {
             return Err(ImgSeqError::new(format!(
                 "unsupported alpha source for {bytes_per_sample}-byte samples with channel {channel:?}"
@@ -1583,7 +1641,7 @@ fn alpha_plane_row_bytes<T: Sample>(layout: &ImageLayout, transform: Transform) 
 
 /// Write the alpha channel into the single plane of a gray frame.
 fn write_alpha_plane<T: Sample, const CHANNELS: usize, const CHANNEL: usize>(
-    frame: &mut VideoFrameMut,
+    target: &mut [PlaneRows<'_>],
     layout: &ImageLayout,
     pixels: &[u8],
     transform: Transform,
@@ -1591,35 +1649,35 @@ fn write_alpha_plane<T: Sample, const CHANNELS: usize, const CHANNEL: usize>(
 ) -> Result<()> {
     let (_, output_height) = transform.output_size(layout.width, layout.height);
     let row_bytes = alpha_plane_row_bytes::<T>(layout, transform)?;
-    let target = plane_target(frame, 0, row_bytes, output_height)?;
-    write_channel::<T, CHANNELS, CHANNEL>(target, pixels, layout, transform, shift);
+    let plane_target = plane_target(target, 0, row_bytes, output_height)?;
+    write_channel::<T, CHANNELS, CHANNEL>(plane_target, pixels, layout, transform, shift);
     Ok(())
 }
 
 /// Fill the single plane of a gray frame with one value.
 fn fill_alpha_plane<T: Sample>(
-    frame: &mut VideoFrameMut,
+    target: &mut [PlaneRows<'_>],
     layout: &ImageLayout,
     transform: Transform,
     value: T,
 ) -> Result<()> {
     let (_, output_height) = transform.output_size(layout.width, layout.height);
     let row_bytes = alpha_plane_row_bytes::<T>(layout, transform)?;
-    let target = plane_target(frame, 0, row_bytes, output_height)?;
+    let plane_target = plane_target(target, 0, row_bytes, output_height)?;
     // A constant plane has nothing to rearrange, so the transform is only in
     // the size it covers.
-    fill_plane::<T>(target, value);
+    fill_plane::<T>(plane_target, value);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        PixelFormat, TRANSFORM_BLOCK, Transform, alpha_channel, extract_channel, for_each_block,
-        image_layout, inverse_orientation, planes_to_write, reverse_samples,
+        ColorFamily, PixelFormat, SampleType, TRANSFORM_BLOCK, Transform, alpha_channel,
+        extract_channel, for_each_block, image_layout, inverse_orientation, planes_to_write,
+        reverse_samples,
     };
     use crate::layout::{ColorType, Orientation};
-    use vapoursynth4_rs::{ColorFamily, SampleType};
 
     /// The 3x2 source every orientation test rearranges, whose values are
     /// `row * 3 + column + 1` so a wrong sample names itself in the failure.
@@ -1935,7 +1993,7 @@ mod tests {
             assert_eq!(gray.bits_per_sample(), bits);
             assert_eq!(rgb.bits_per_sample(), bits);
             assert_eq!(gray.color_family(), ColorFamily::Gray);
-            assert_eq!(rgb.color_family(), ColorFamily::RGB);
+            assert_eq!(rgb.color_family(), ColorFamily::Rgb);
             assert_eq!(gray.sample_type(), SampleType::Integer);
             let bytes = if bits <= 8 { 1 } else { 2 };
             assert_eq!(gray.bytes_per_sample(), bytes);
@@ -2162,7 +2220,7 @@ mod tests {
             let name = format.name();
             assert_eq!(format.bits_per_sample(), depth, "{name}");
             assert_eq!(format.sub_sampling(), subsampling, "{name}");
-            assert_eq!(format.color_family(), ColorFamily::YUV, "{name}");
+            assert_eq!(format.color_family(), ColorFamily::Yuv, "{name}");
             assert_eq!(format.plane_count(), 3, "{name}");
             // Only the eight bit formats are stored in a byte.
             let word = if depth == 8 { 1 } else { 2 };

@@ -12,6 +12,7 @@ mod pixel;
 mod planar;
 mod prefetch;
 mod source;
+mod vs_color;
 mod writer;
 
 use source::{Read, ReadAlpha};

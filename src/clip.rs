@@ -19,14 +19,15 @@ use vapoursynth4_rs::{
 
 use crate::{
     animation::{AnimationSource, SegmentTable},
-    color::{SourceIndices, set_frame_properties},
+    color::SourceIndices,
     decoder::{self, DecodeTimings, DecodedImage, Demand, ImageInfo, Pixels, PlaneRows, RowSink},
     error::{ImgSeqError, Result},
     pixel::{
-        PixelFormat, PlaneSource, WriteTimings, write_alpha, write_decoded_planes,
-        write_opaque_alpha, write_planar,
+        ColorFamily, PixelFormat, PlaneSource, SampleType, WriteTimings, write_alpha,
+        write_decoded_planes, write_opaque_alpha, write_planar,
     },
     prefetch::{Payload, Prepare},
+    vs_color::set_frame_properties,
 };
 
 /// One of the clips an image sequence hands out.
@@ -87,13 +88,32 @@ pub fn demand_of(clips: &[Clip]) -> Demand {
     }
 }
 
+/// Converts a core [`ColorFamily`] to VapourSynth's [`vapoursynth4_rs::ColorFamily`].
+#[must_use]
+pub const fn vs_color_family(family: ColorFamily) -> vapoursynth4_rs::ColorFamily {
+    match family {
+        ColorFamily::Gray => vapoursynth4_rs::ColorFamily::Gray,
+        ColorFamily::Rgb => vapoursynth4_rs::ColorFamily::RGB,
+        ColorFamily::Yuv => vapoursynth4_rs::ColorFamily::YUV,
+    }
+}
+
+/// Converts a core [`SampleType`] to VapourSynth's [`vapoursynth4_rs::SampleType`].
+#[must_use]
+pub const fn vs_sample_type(sample_type: SampleType) -> vapoursynth4_rs::SampleType {
+    match sample_type {
+        SampleType::Integer => vapoursynth4_rs::SampleType::Integer,
+        SampleType::Float => vapoursynth4_rs::SampleType::Float,
+    }
+}
+
 /// Output format of one clip of a sequence of `format` images.
 #[must_use]
 pub fn query_format(core: &CoreHandle, format: PixelFormat) -> vapoursynth4_rs::frame::VideoFormat {
     let (sub_sampling_w, sub_sampling_h) = format.sub_sampling();
     core.query_video_format(
-        format.color_family(),
-        format.sample_type(),
+        vs_color_family(format.color_family()),
+        vs_sample_type(format.sample_type()),
         format.bits_per_sample(),
         sub_sampling_w,
         sub_sampling_h,
@@ -229,12 +249,9 @@ impl ClipFrames {
                     && let Some(index) = clips.iter().position(|&clip| clip == Clip::Alpha)
                 {
                     let format = Clip::Alpha.pixel_format(decoded.format);
-                    timings[index].write = write_opaque_alpha(
-                        &mut frames[index],
-                        format,
-                        output_width,
-                        output_height,
-                    )?;
+                    let mut rows = plane_rows(&mut frames[index], format, width, height)?;
+                    timings[index].write =
+                        write_opaque_alpha(&mut rows, format, output_width, output_height)?;
                 }
                 let sink = row_sink(&mut frames, clips, decoded.format, width, height)?;
                 stream.fill(sink)?
@@ -513,9 +530,14 @@ fn write_frame(
     decoded: &DecodedImage,
 ) -> Result<WriteTimings> {
     let transform = decoded.transform;
+    let width = usize::try_from(decoded.output_width())
+        .map_err(|_| ImgSeqError::new("image width does not fit this platform"))?;
+    let height = usize::try_from(decoded.output_height())
+        .map_err(|_| ImgSeqError::new("image height does not fit this platform"))?;
+    let mut rows = plane_rows(frame, format, width, height)?;
     match (clip, &decoded.pixels) {
         (Clip::Color, Pixels::Planar { planes, .. }) => write_decoded_planes(
-            frame,
+            &mut rows,
             decoded.format,
             decoded.width,
             decoded.height,
@@ -535,7 +557,7 @@ fn write_frame(
                 plane_stride,
             },
         ) => write_decoded_planes(
-            frame,
+            &mut rows,
             decoded.format,
             decoded.width,
             decoded.height,
@@ -549,7 +571,8 @@ fn write_frame(
             transform,
         ),
         (Clip::Color, Pixels::Interleaved { color_type, buffer }) => write_planar(
-            frame,
+            &mut rows,
+            format,
             *color_type,
             decoded.width,
             decoded.height,
@@ -565,7 +588,7 @@ fn write_frame(
                 alpha: Some(alpha), ..
             },
         ) => write_decoded_planes(
-            frame,
+            &mut rows,
             format,
             decoded.width,
             decoded.height,
@@ -573,7 +596,7 @@ fn write_frame(
             transform,
         ),
         (Clip::Alpha, Pixels::Planar { alpha: None, .. }) => write_opaque_alpha(
-            frame,
+            &mut rows,
             format,
             decoded.output_width(),
             decoded.output_height(),
@@ -590,7 +613,7 @@ fn write_frame(
                 plane_stride,
             },
         ) => write_decoded_planes(
-            frame,
+            &mut rows,
             format,
             decoded.width,
             decoded.height,
@@ -606,13 +629,14 @@ fn write_frame(
         // A decode whose buffer holds colour planes only states no alpha of its own,
         // because every channel of that picture is one of them.
         (Clip::Alpha, Pixels::Strided { alpha: false, .. }) => write_opaque_alpha(
-            frame,
+            &mut rows,
             format,
             decoded.output_width(),
             decoded.output_height(),
         ),
         (Clip::Alpha, Pixels::Interleaved { color_type, buffer }) => write_alpha(
-            frame,
+            &mut rows,
+            format,
             *color_type,
             decoded.width,
             decoded.height,

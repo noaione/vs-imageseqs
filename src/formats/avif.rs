@@ -30,8 +30,8 @@ use std::{
     time::Instant,
 };
 
+use crate::pixel::ColorFamily;
 use dav1d::{PixelLayout, PlanarImageComponent};
-use vapoursynth4_rs::ColorFamily;
 
 use crate::{
     color::{Cicp, UNSPECIFIED},
@@ -252,7 +252,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     // planar format to be handed out as, and a monochrome one is a single
     // plane this reader has no avif path for. The probe left both to libheif,
     // so this is the same library the description named.
-    if info.format.color_family() != ColorFamily::YUV {
+    if info.format.color_family() != ColorFamily::Yuv {
         return super::heif::decode(info, demand);
     }
     // A grid's picture is its tiles, so what it is made of comes from their
@@ -3493,7 +3493,7 @@ mod tests {
             // it. Everything else -- r,g,b and monochrome alike -- is libheif's,
             // and libheif applies the container's own transform as it decodes:
             // the size it reports is the shown one and nothing is left to apply.
-            let decoded_here = matches!(shown_info.format.color_family(), ColorFamily::YUV);
+            let decoded_here = matches!(shown_info.format.color_family(), ColorFamily::Yuv);
             if !decoded_here {
                 assert_eq!((shown_info.width, shown_info.height), shown, "{name}");
                 assert_eq!(shown_info.transform, Transform::IDENTITY, "{name}");

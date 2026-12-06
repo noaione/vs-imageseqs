@@ -34,11 +34,11 @@ use std::{path::Path, sync::Arc, time::Instant};
 use std::{fs::File, io::BufReader};
 
 use crate::layout::{ColorType, Orientation};
+use crate::pixel::ColorFamily;
 use libheif_rs::{
     Chroma, ColorPrimaries, ColorProfile, ColorSpace, HeifContext, ImageHandle, LibHeif,
     MatrixCoefficients, Plane, RgbChroma, TransferCharacteristics, color_profile_types,
 };
-use vapoursynth4_rs::ColorFamily;
 
 use crate::{
     color::{Cicp, UNSPECIFIED},
@@ -553,7 +553,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     // planes are the same three in the same order either way -- the format's
     // own plane order -- so the colorspace is the only thing that decides
     // which channel feeds which plane.
-    let channels = if info.format.color_family() == ColorFamily::RGB {
+    let channels = if info.format.color_family() == ColorFamily::Rgb {
         [decoded.r.as_ref(), decoded.g.as_ref(), decoded.b.as_ref()]
     } else {
         [decoded.y.as_ref(), decoded.cb.as_ref(), decoded.cr.as_ref()]
@@ -637,9 +637,9 @@ fn pack_plane(
     // other colourscheme.
     let name = match (info.format.color_family(), frame_plane) {
         (_, 3) => "alpha",
-        (ColorFamily::RGB, 0) => "red",
-        (ColorFamily::RGB, 1) => "green",
-        (ColorFamily::RGB, 2) => "blue",
+        (ColorFamily::Rgb, 0) => "red",
+        (ColorFamily::Rgb, 1) => "green",
+        (ColorFamily::Rgb, 2) => "blue",
         (_, 0) => "luma",
         (_, 1) => "blue chroma",
         _ => "red chroma",
@@ -1265,7 +1265,7 @@ mod tests {
             let path = std::path::PathBuf::from("tests/fixtures").join(name);
             let info = describe_at(&path, true).unwrap_or_else(|| panic!("{name} is described"));
             assert!(
-                matches!(info.format.color_family(), ColorFamily::RGB),
+                matches!(info.format.color_family(), ColorFamily::Rgb),
                 "{name} is r,g,b: {:?}",
                 info.format
             );

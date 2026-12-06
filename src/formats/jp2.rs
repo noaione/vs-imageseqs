@@ -232,7 +232,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     }
     let pixels = if let Some(palette) = &header.palette {
         palette_buffer(components, &header, palette, &info.path)?
-    } else if format.color_family() == vapoursynth4_rs::ColorFamily::YUV {
+    } else if format.color_family() == crate::pixel::ColorFamily::Yuv {
         decode_yuv(components, &header, format, &info.path)?
     } else {
         decode_interleaved(&decoded, &header, color_type, &info.path)?

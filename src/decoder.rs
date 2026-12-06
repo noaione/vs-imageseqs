@@ -4,11 +4,9 @@ use std::{
     time::Duration,
 };
 
-use vapoursynth4_rs::ffi;
-
 use crate::{
     animation::{Rate, Segment, SegmentTable},
-    color::Cicp,
+    color::{ChromaLocation, Cicp},
     error::{ImgSeqError, Result},
     formats,
     formats::identify::{self, Format},
@@ -115,7 +113,7 @@ pub struct ImageInfo {
     /// The position of the chroma samples the file states, which is written as
     /// `_ChromaLocation` for a subsampled frame and is `None` for a file that
     /// names no position; see [`crate::color::chroma_location`].
-    pub chroma_location: Option<ffi::VSChromaLocation>,
+    pub chroma_location: Option<ChromaLocation>,
     /// The exif orientation the file states, which is reported as a property
     /// whatever the caller asked for.
     pub orientation: Orientation,
