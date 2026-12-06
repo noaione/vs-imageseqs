@@ -19,7 +19,7 @@ use vapoursynth4_rs::{
 use crate::{
     animation::{Rate, SegmentTable},
     clip::{Clip, FrameBuilder, READ_ALPHA_CLIPS, READ_CLIPS, query_format},
-    error::{ImgSeqError, Result},
+    error::{ImgSeqError, Result, VsError, VsResult},
     pixel::PixelFormat,
     prefetch::{self, Prefetcher},
 };
@@ -207,7 +207,7 @@ impl SequenceArgs {
 }
 
 impl Filter for Read {
-    type Error = ImgSeqError;
+    type Error = VsError;
     type FrameType = VideoFrame;
     type FilterData = ();
 
@@ -220,7 +220,7 @@ impl Filter for Read {
         mut output: MapMut<'_>,
         _data: Option<&Self::FilterData>,
         mut core: CoreRef,
-    ) -> Result<()> {
+    ) -> VsResult<()> {
         let args = SequenceArgs::read(&input, READ_CLIPS, &core)?;
         log_create(&mut core, &args, READ_CLIPS);
         let info = args.video_info(&core, Clip::Color);
@@ -243,13 +243,19 @@ impl Filter for Read {
         _frame_data: *mut *mut c_void,
         _frame_ctx: FrameContext,
         core: CoreRef,
-    ) -> Result<Option<Self::FrameType>> {
-        clip_frame(&self.sequence, Clip::Color, n, activation_reason, core)
+    ) -> VsResult<Option<Self::FrameType>> {
+        Ok(clip_frame(
+            &self.sequence,
+            Clip::Color,
+            n,
+            activation_reason,
+            core,
+        )?)
     }
 }
 
 impl Filter for ReadAlpha {
-    type Error = ImgSeqError;
+    type Error = VsError;
     type FrameType = VideoFrame;
     type FilterData = ();
 
@@ -262,7 +268,7 @@ impl Filter for ReadAlpha {
         mut output: MapMut<'_>,
         _data: Option<&Self::FilterData>,
         mut core: CoreRef,
-    ) -> Result<()> {
+    ) -> VsResult<()> {
         let args = SequenceArgs::read(&input, READ_ALPHA_CLIPS, &core)?;
         log_create(&mut core, &args, READ_ALPHA_CLIPS);
         let color_info = args.video_info(&core, Clip::Color);
@@ -305,8 +311,14 @@ impl Filter for ReadAlpha {
         _frame_data: *mut *mut c_void,
         _frame_ctx: FrameContext,
         core: CoreRef,
-    ) -> Result<Option<Self::FrameType>> {
-        clip_frame(&self.sequence, Clip::Alpha, n, activation_reason, core)
+    ) -> VsResult<Option<Self::FrameType>> {
+        Ok(clip_frame(
+            &self.sequence,
+            Clip::Alpha,
+            n,
+            activation_reason,
+            core,
+        )?)
     }
 }
 

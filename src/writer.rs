@@ -45,7 +45,7 @@ use std::{
 
 use crate::{
     convert::{self, Converter, Plane},
-    error::{ImgSeqError, Result},
+    error::{ImgSeqError, Result, VsError, VsResult},
 };
 use png::{BitDepth, ColorType, DeflateCompression, Encoder, Filter as PngFilter, Info};
 use vapoursynth4_rs::{
@@ -1282,7 +1282,7 @@ impl PNGWrite {
 }
 
 impl Filter for PNGWrite {
-    type Error = ImgSeqError;
+    type Error = VsError;
     type FrameType = VideoFrame;
     type FilterData = ();
 
@@ -1306,7 +1306,7 @@ impl Filter for PNGWrite {
         mut output: MapMut<'_>,
         _data: Option<&Self::FilterData>,
         mut core: CoreRef,
-    ) -> Result<()> {
+    ) -> VsResult<()> {
         let args = WriteArgs::read(&input)?;
         let info = args.color.info().clone();
         let mut dependencies = Vec::with_capacity(2);
@@ -1350,7 +1350,7 @@ impl Filter for PNGWrite {
         _frame_data: *mut *mut c_void,
         mut frame_ctx: FrameContext,
         core: CoreRef,
-    ) -> Result<Option<Self::FrameType>> {
+    ) -> VsResult<Option<Self::FrameType>> {
         match activation_reason {
             // The two stage request is what makes this a writer rather than a
             // source: the frame is asked for here and the writing happens once
@@ -1363,7 +1363,7 @@ impl Filter for PNGWrite {
                 Ok(None)
             }
             ffi::VSActivationReason::AllFramesReady => {
-                self.write_frame(n, &mut frame_ctx, core).map(Some)
+                Ok(Some(self.write_frame(n, &mut frame_ctx, core)?))
             }
             _ => Ok(None),
         }

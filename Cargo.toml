@@ -39,6 +39,7 @@ jxl = { version = "0.8.0", default-features = false, features = [
     "all-simd"
 ] }
 dav1d = { version = "0.12.1", default-features = false }
+thiserror = "2.0.20"
 # A pure-Rust jpeg 2000 decoder: `jpeg2k` and the OpenJPEG sources
 # `openjpeg-sys` compiled needed a C toolchain and a build directory on every
 # platform, and it was the one dependency whose build failed without a

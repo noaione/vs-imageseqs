@@ -615,10 +615,7 @@ pub const fn orientation_size(transform: Transform, width: u32, height: u32) -> 
 /// Builds the error every decoder path reports, so the format modules in
 /// [`crate::formats`] word theirs the same way.
 pub(crate) fn image_error(action: &str, path: &Path, error: impl std::fmt::Display) -> ImgSeqError {
-    ImgSeqError::new(format!(
-        "failed to {action} image '{}': {error}",
-        path.display()
-    ))
+    ImgSeqError::image(action, path, error)
 }
 
 /// How much of a file a probe may read. A header is never close to this: the
