@@ -38,7 +38,7 @@ libheif-rs = { version = "3.0.0", default-features = false, features = [
 jxl = { version = "0.8.0", default-features = false, features = [
     "all-simd"
 ] }
-dav1d = { version = "0.11.1", default-features = false }
+dav1d = { version = "0.12.1", default-features = false }
 # A pure-Rust jpeg 2000 decoder: `jpeg2k` and the OpenJPEG sources
 # `openjpeg-sys` compiled needed a C toolchain and a build directory on every
 # platform, and it was the one dependency whose build failed without a
@@ -62,7 +62,7 @@ png = { version = "0.18.1", default-features = false, features = [
 # it; see `src/formats/jpeg.rs`. `zune-core` is the colorspace and options
 # type the two crates share, and it is named directly so that a decoder is
 # built by this module's own options rather than a default.
-zune-core = { version = "0.5.3", default-features = false, features = ["std"] }
+zune-core = { version = "0.5.4", default-features = false, features = ["std"] }
 zune-jpeg = { version = "0.5.15", default-features = false, features = ["std", "neon", "x86"] }
 # animated gif is composed here, whose compositor is the one this replaces and whose
 # frame iterator decodes every picture to find the timeline; see `src/animation/gif.rs`
