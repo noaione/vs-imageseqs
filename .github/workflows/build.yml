@@ -509,7 +509,9 @@ jobs:
           sdist=$(ls dist/*.tar.gz)
           echo "checking $sdist"
           for file in \
-            build.rs Cargo.toml Cargo.lock vcpkg.json hatch_build.py \
+            crates/vs-imageseqs/build.rs crates/vs-imageseqs/Cargo.toml \
+            crates/imageseqs/Cargo.toml crates/imageseqs-core/Cargo.toml \
+            Cargo.toml Cargo.lock vcpkg.json hatch_build.py \
             pyproject.toml CHANGELOG.md tools/build-macos-native.sh \
             tools/build-libheif.sh tools/libheif-pin.sh \
             tools/build-manylinux.sh tools/build-musllinux.sh \
@@ -523,7 +525,7 @@ jobs:
               exit 1
             }
           done
-          tar -tzf "$sdist" | grep -Eq '/src/.*\.rs$' || {
+          tar -tzf "$sdist" | grep -Eq '/crates/.*\.rs$' || {
             echo "missing the rust sources in $sdist"
             exit 1
           }

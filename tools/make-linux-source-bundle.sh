@@ -32,8 +32,8 @@ bundle="$work/$name"
 rm -rf "$bundle"
 mkdir -p "$bundle/.cargo" "$bundle/native-archives" source-bundle
 
-cp -a src tools tests docs LICENSES "$bundle/"
-cp Cargo.toml Cargo.lock build.rs pyproject.toml hatch_build.py README.md CHANGELOG.md \
+cp -a crates tools tests docs LICENSES "$bundle/"
+cp Cargo.toml Cargo.lock pyproject.toml hatch_build.py README.md CHANGELOG.md \
     LICENSE THIRD_PARTY_NOTICES "$bundle/"
 cp "$archives"/*.tar.gz "$bundle/native-archives/"
 cp docs/LINUX-BUILD.md "$bundle/BUILDING.md"

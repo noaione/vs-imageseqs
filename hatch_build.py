@@ -168,7 +168,7 @@ def build_plugin(root: Path, environment: dict[str, str], variant: Variant) -> P
     """
     cargo = environment.get("CARGO", "cargo")
     build_environment = dict(environment)
-    command = [cargo, "build", "--release", "--locked"]
+    command = [cargo, "build", "--release", "--locked", "-p", "vs-imageseqs"]
     if variant.target_cpu is not None:
         # Even a native build needs --target: otherwise RUSTFLAGS also compile
         # build scripts and proc macros for an ISA the CI host may not support.

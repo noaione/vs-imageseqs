@@ -1,6 +1,10 @@
 [workspace]
-members = [".", "crates/imageseqs-core", "crates/imageseqs"]
-default-members = [".", "crates/imageseqs-core", "crates/imageseqs"]
+resolver = "3"
+members = [
+    "crates/imageseqs-core",
+    "crates/imageseqs",
+    "crates/vs-imageseqs",
+]
 
 [workspace.package]
 version = "0.4.2"
@@ -69,32 +73,6 @@ qoi = { version = "0.4.1", default-features = false, features = ["std"] }
 # `crates/imageseqs/src/formats/webp.rs`, `crates/imageseqs/src/animation/webp.rs` and
 # `docs/improvements/35-wpd-webp-decoder.md`.
 wpd = { git = "https://github.com/halidecx/wpd", rev = "6fa9de20df3eacc5259751573c220ea6a7b03e5b" }
-
-[package]
-name = "vs-imageseqs"
-version.workspace = true
-edition.workspace = true
-authors.workspace = true
-license.workspace = true
-readme = "./README.md"
-keywords = ["vapoursynth", "image-reader"]
-description = "Rust-based image sequences reader for VapourSynth"
-repository.workspace = true
-homepage = "https://github.com/noaione/vs-imageseqs"
-rust-version.workspace = true
-
-[lib]
-crate-type = ["cdylib"]
-
-[dependencies]
-imageseqs-core.workspace = true
-imageseqs.workspace = true
-png.workspace = true
-thiserror.workspace = true
-vapoursynth4-rs = { version = "0.6.0", default-features = false, features = [
-    "vs-42", # >=R74
-    "vsscript-43" # >=R79
-] }
 
 [profile.release]
 opt-level = 3

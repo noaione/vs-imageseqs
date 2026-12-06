@@ -615,7 +615,7 @@ def check_build_targets() -> None:
                     compiler.return_value.stdout = f"rustc test\nhost: {host}\n"
                     result = hook.build_plugin(root, environment, variant)
                 calls = compiler.call_args_list
-                command = ["selected-cargo", "build", "--release", "--locked"]
+                command = ["selected-cargo", "build", "--release", "--locked", "-p", "vs-imageseqs"]
                 if variant.target_cpu:
                     command.extend(["--target", host])
                 label = f"build: {host} {variant.target_cpu or 'baseline'} target={explicit_target}"

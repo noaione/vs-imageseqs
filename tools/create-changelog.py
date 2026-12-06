@@ -86,9 +86,29 @@ def stated_version(path: Path, table: str) -> str:
         raise SystemExit(f"{path} is missing") from None
     except tomllib.TOMLDecodeError as error:
         raise SystemExit(f"{path} is not valid TOML: {error}") from None
-    version = document.get(table, {}).get("version")
+    if table == "workspace.package":
+        version = document.get("workspace", {}).get("package", {}).get("version")
+    else:
+        version = document.get(table, {}).get("version")
     if not isinstance(version, str):
         raise SystemExit(f"{path} states no [{table}] version")
+    return version
+
+
+def cargo_version(path: Path) -> str:
+    """The version stated by a single-crate or workspace root `Cargo.toml`."""
+    try:
+        with path.open("rb") as handle:
+            document = tomllib.load(handle)
+    except FileNotFoundError:
+        raise SystemExit(f"{path} is missing") from None
+    except tomllib.TOMLDecodeError as error:
+        raise SystemExit(f"{path} is not valid TOML: {error}") from None
+    version = document.get("package", {}).get("version")
+    if not isinstance(version, str):
+        version = document.get("workspace", {}).get("package", {}).get("version")
+    if not isinstance(version, str):
+        raise SystemExit(f"{path} states no [package] or [workspace.package] version")
     return version
 
 
@@ -101,7 +121,7 @@ def check_versions(root: Path, version: str) -> None:
     """
     stated = {
         "pyproject.toml": stated_version(root / "pyproject.toml", "project"),
-        "Cargo.toml": stated_version(root / "Cargo.toml", "package"),
+        "Cargo.toml": cargo_version(root / "Cargo.toml"),
     }
     mismatched = [f"{name} states {found}" for name, found in stated.items() if found != version]
     if mismatched:

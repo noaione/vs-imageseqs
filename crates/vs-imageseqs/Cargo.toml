@@ -1,0 +1,24 @@
+[package]
+name = "vs-imageseqs"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+readme = "../../README.md"
+keywords = ["vapoursynth", "image-reader"]
+description = "Rust-based image sequences reader for VapourSynth"
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+imageseqs-core.workspace = true
+imageseqs.workspace = true
+png.workspace = true
+thiserror.workspace = true
+vapoursynth4-rs = { version = "0.6.0", default-features = false, features = [
+    "vs-42", # >=R74
+    "vsscript-43" # >=R79
+] }
