@@ -509,10 +509,7 @@ mod tests {
     use super::*;
 
     fn fixture(name: &str) -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("fixtures")
-            .join(name)
+        crate::fixture(name)
     }
 
     /// One fixture's planes, from the probe to the decoded pixels.

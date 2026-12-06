@@ -1,15 +1,15 @@
-mod animation;
 mod clip;
 mod convert;
-mod decoder;
 mod error;
-mod formats;
 mod prefetch;
 mod source;
 mod vs_color;
 mod writer;
 
-pub(crate) use imageseqs_core::{color, exif, layout, pixel};
+pub(crate) use imageseqs::decoder;
+#[cfg(test)]
+pub(crate) use imageseqs_core::layout;
+pub(crate) use imageseqs_core::{animation, color, pixel};
 
 use source::{Read, ReadAlpha};
 use writer::PNGWrite;

@@ -350,6 +350,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 
 [[package]]
+name = "imageseqs"
+version = "0.4.2"
+dependencies = [
+ "dav1d",
+ "exr",
+ "gif",
+ "hayro-jpeg2000",
+ "imageseqs-core",
+ "jxl",
+ "libheif-rs",
+ "png",
+ "qoi",
+ "tiff",
+ "wpd",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "imageseqs-core"
 version = "0.4.2"
 dependencies = [
@@ -882,21 +901,11 @@ checksum = "03c2856837ef78f57382f06b2b8563a2f512f7185d732608fd9176cb3b8edf0e"
 name = "vs-imageseqs"
 version = "0.4.2"
 dependencies = [
- "dav1d",
- "exr",
- "gif",
- "hayro-jpeg2000",
+ "imageseqs",
  "imageseqs-core",
- "jxl",
- "libheif-rs",
  "png",
- "qoi",
  "thiserror",
- "tiff",
  "vapoursynth4-rs",
- "wpd",
- "zune-core",
- "zune-jpeg",
 ]
 
 [[package]]

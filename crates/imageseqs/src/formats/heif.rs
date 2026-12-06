@@ -833,7 +833,7 @@ mod tests {
 
     #[test]
     fn a_colour_fixture_is_probed_as_the_yuv_it_holds() {
-        let path = PathBuf::from("tests/fixtures/alpha-rgba8.heic");
+        let path = crate::fixture("alpha-rgba8.heic");
         if !path.is_file() {
             return;
         }
@@ -870,7 +870,7 @@ mod tests {
     /// a plane shifted up by four would hold values sixteen times these.
     #[test]
     fn a_twelve_bit_colour_heic_is_handed_out_as_its_own_planes() {
-        let path = PathBuf::from("tests/fixtures/heic-yuv420p12.heic");
+        let path = crate::fixture("heic-yuv420p12.heic");
         let info = image_info_at(&path, true, None).expect("a colour heic");
         assert_eq!((info.width, info.height), (8, 6));
         assert_eq!(info.format, PixelFormat::Yuv420P12);
@@ -926,7 +926,7 @@ mod tests {
     /// the two files are the same bytes through two libraries, plane for plane.
     #[test]
     fn a_heic_that_stores_av1_decodes_through_libheif() {
-        let path = PathBuf::from("tests/fixtures/heic-av1.heic");
+        let path = crate::fixture("heic-av1.heic");
         let info = image_info_at(&path, true, None).expect("a heic");
         assert_eq!((info.width, info.height), (64, 48));
         assert_eq!(info.format, PixelFormat::Yuv420P8);
@@ -944,9 +944,8 @@ mod tests {
 
         // The file it was cut from, read by the avif reader: the same payload, so
         // the same samples.
-        let avif =
-            crate::decoder::probe(Path::new("tests/fixtures/avif-yuv420p.avif"), true, false)
-                .expect("the avif describes it");
+        let avif = crate::decoder::probe(&crate::fixture("avif-yuv420p.avif"), true, false)
+            .expect("the avif describes it");
         let from_avif =
             crate::formats::avif::decode(&avif, Demand::ALL).expect("the avif is decoded");
         let Pixels::Planar { planes: source, .. } = from_avif.pixels else {
@@ -980,7 +979,7 @@ mod tests {
                 (3, 4),
             ),
         ] {
-            let path = PathBuf::from("tests/fixtures").join(name);
+            let path = crate::fixture(name);
             if !path.is_file() {
                 return;
             }
@@ -1012,7 +1011,7 @@ mod tests {
     /// rearranges a sample itself.
     #[test]
     fn rotation_off_undoes_a_rotated_heic_through_the_transform() {
-        let path = PathBuf::from("tests/fixtures/orientation-heic-rot-90.heic");
+        let path = crate::fixture("orientation-heic-rot-90.heic");
         if !path.is_file() {
             return;
         }
@@ -1033,7 +1032,7 @@ mod tests {
 
     #[test]
     fn a_monochrome_fixture_keeps_its_gray_format() {
-        let path = PathBuf::from("tests/fixtures/mono-alpha.heic");
+        let path = crate::fixture("mono-alpha.heic");
         if !path.is_file() {
             return;
         }
@@ -1047,15 +1046,9 @@ mod tests {
 
     #[test]
     fn another_container_is_not_described_here() {
-        for path in [
-            "tests/fixtures/mono-alpha.avif",
-            "tests/fixtures/mono-alpha.png",
-            "tests/fixtures/alpha-rgba8.jxl",
-        ] {
-            assert!(
-                image_info_at(Path::new(path), true, None).is_none(),
-                "{path}"
-            );
+        for name in ["mono-alpha.avif", "mono-alpha.png", "alpha-rgba8.jxl"] {
+            let path = crate::fixture(name);
+            assert!(image_info_at(&path, true, None).is_none(), "{name}");
         }
     }
 
@@ -1262,7 +1255,7 @@ mod tests {
             "alpha-rgba8.avif",
             "animation.avif",
         ] {
-            let path = std::path::PathBuf::from("tests/fixtures").join(name);
+            let path = crate::fixture(name);
             let info = describe_at(&path, true).unwrap_or_else(|| panic!("{name} is described"));
             assert!(
                 matches!(info.format.color_family(), ColorFamily::Rgb),
@@ -1299,7 +1292,7 @@ mod tests {
     /// reach the same frame, by turning it in a different place.
     #[test]
     fn a_rotated_rgb_container_arrives_already_turned() {
-        let path = Path::new("tests/fixtures/orientation-avif-rgb-irot-1.avif");
+        let path = &crate::fixture("orientation-avif-rgb-irot-1.avif");
         let info = describe_at(path, true).expect("libheif describes it");
         assert_eq!(info.format, PixelFormat::Rgb8);
         // `irot` one is a quarter turn, which swaps the sides; libheif has

@@ -723,10 +723,7 @@ mod tests {
     use crate::{decoder::image_error, error::Result};
 
     fn fixture(name: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("fixtures")
-            .join(name)
+        crate::fixture(name)
     }
 
     /// The walk through an open of its own, which is what a probe hands it.

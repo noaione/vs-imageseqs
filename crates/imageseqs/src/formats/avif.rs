@@ -2673,7 +2673,7 @@ mod tests {
     /// read that fills it.
     #[test]
     fn a_range_past_the_end_of_a_file_is_not_allocated() {
-        let path = Path::new("tests/fixtures/avif-yuv420p.avif");
+        let path = &crate::fixture("avif-yuv420p.avif");
         let mut file = File::open(path).expect("the fixture opens");
         let length = file_length(&file).expect("the fixture has a length");
         let error = read_range(&mut file, length as u64, 0..usize::MAX)
@@ -2738,7 +2738,7 @@ mod tests {
     /// `image` decoder produces and handed to that decoder.
     #[test]
     fn a_split_item_fixture_is_read_as_the_yuv_it_holds() {
-        let path = Path::new("tests/fixtures/avif-split-extents.avif");
+        let path = &crate::fixture("avif-split-extents.avif");
         let info = crate::decoder::probe(path, true, false).expect("the container describes it");
         assert_eq!((info.width, info.height), (64, 48));
         assert_eq!(info.format, PixelFormat::Yuv420P8);
@@ -2777,7 +2777,7 @@ mod tests {
                 ColorType::Rgb16,
             ),
         ] {
-            let path = Path::new("tests/fixtures").join(name);
+            let path = crate::fixture(name);
             let info = image_info_at(&path, true).expect("the container describes it");
             assert_eq!(info.format, format, "{name}");
             assert_eq!(info.color_type, color_type, "{name}");
@@ -2826,7 +2826,7 @@ mod tests {
             ("avif-yuv420p12.avif", PixelFormat::Yuv420P12, (4, 3)),
             ("avif-yuv422p12.avif", PixelFormat::Yuv422P12, (4, 6)),
         ] {
-            let path = Path::new("tests/fixtures").join(name);
+            let path = crate::fixture(name);
             let info = image_info_at(&path, true).expect("the container describes it");
             assert_eq!((info.width, info.height), (8, 6), "{name}");
             assert_eq!(info.format, format, "{name}");
@@ -2884,7 +2884,7 @@ mod tests {
 
     #[test]
     fn a_yuv_fixture_with_an_alpha_item_is_probed_as_the_page_and_its_alpha() {
-        let path = Path::new("tests/fixtures/alpha-yuv420p.avif");
+        let path = &crate::fixture("alpha-yuv420p.avif");
         let info = image_info_at(path, true).expect("the container describes it");
         assert_eq!((info.width, info.height), (4, 4));
         assert_eq!(info.format, PixelFormat::Yuv420P8);
@@ -2900,7 +2900,7 @@ mod tests {
         // Both of these state bt.2020 primaries with the identity matrix, whose
         // samples are r,g,b, so neither is handed out as yuv.
         for name in ["cicp-rgb8.avif", "alpha-rgba8.avif"] {
-            let path = Path::new("tests/fixtures").join(name);
+            let path = crate::fixture(name);
             let info = image_info_at(&path, true).expect("the container describes it");
             assert_eq!(info.format, PixelFormat::Rgb8, "{name}");
             // This module claims the file either way and hands it to libheif,
@@ -2930,7 +2930,7 @@ mod tests {
 
     #[test]
     fn a_monochrome_fixture_keeps_its_gray_format() {
-        let path = Path::new("tests/fixtures/mono-alpha.avif");
+        let path = &crate::fixture("mono-alpha.avif");
         let info = image_info_at(path, true).expect("the container describes it");
         assert_eq!(info.format, PixelFormat::Gray8);
         // The item holds one sample per pixel plus an alpha plane, which is
@@ -2955,14 +2955,14 @@ mod tests {
 
     #[test]
     fn another_container_is_not_described_here() {
-        assert!(image_info_at(Path::new("tests/fixtures/alpha-rgba8.heic"), true).is_none());
-        assert!(image_info_at(Path::new("tests/fixtures/alpha-rgba8.jxl"), true).is_none());
-        assert!(image_info_at(Path::new("tests/fixtures/nowhere.avif"), true).is_none());
+        assert!(image_info_at(&crate::fixture("alpha-rgba8.heic"), true).is_none());
+        assert!(image_info_at(&crate::fixture("alpha-rgba8.jxl"), true).is_none());
+        assert!(image_info_at(&crate::fixture("nowhere.avif"), true).is_none());
     }
 
     #[test]
     fn a_probed_fixture_decodes_into_the_planes_its_format_describes() {
-        let path = Path::new("tests/fixtures/avif-yuv420p.avif");
+        let path = &crate::fixture("avif-yuv420p.avif");
         let info = image_info_at(path, true).expect("the container describes it");
         let decoded = decode(&info, Demand::ALL).expect("the item is decoded");
         let Pixels::Planar { planes, alpha } = decoded.pixels else {
@@ -2981,7 +2981,7 @@ mod tests {
 
     #[test]
     fn the_planes_of_an_alpha_fixture_are_the_ones_its_source_holds() {
-        let path = Path::new("tests/fixtures/alpha-yuv420p.avif");
+        let path = &crate::fixture("alpha-yuv420p.avif");
         let info = image_info_at(path, true).expect("the container describes it");
         let decoded = decode(&info, Demand::ALL).expect("the item is decoded");
         let Pixels::Planar { planes, alpha } = decoded.pixels else {
@@ -3012,7 +3012,7 @@ mod tests {
     /// gives a call that does want it.
     #[test]
     fn a_colour_only_decode_does_not_read_the_alpha_item() {
-        let path = Path::new("tests/fixtures/alpha-yuv420p.avif");
+        let path = &crate::fixture("alpha-yuv420p.avif");
         let info = image_info_at(path, true).expect("the container describes it");
         let wanted = decode(&info, Demand::ALL).expect("the item is decoded");
         let Pixels::Planar {
@@ -3038,7 +3038,7 @@ mod tests {
     /// hands out the alpha clip still fails on that item.
     #[test]
     fn a_colour_only_decode_reads_a_file_whose_alpha_item_is_broken() {
-        let path = Path::new("tests/fixtures/avif-broken-alpha.avif");
+        let path = &crate::fixture("avif-broken-alpha.avif");
         let info = image_info_at(path, true).expect("the container describes it");
         assert_eq!((info.width, info.height), (64, 48));
         assert_eq!(info.format, PixelFormat::Yuv420P8);
@@ -3052,7 +3052,7 @@ mod tests {
         assert!(alpha.is_none());
         // The same picture the file this one was cut from holds, which is the
         // check that the colour item is the one that was copied in.
-        let source = Path::new("tests/fixtures/avif-yuv420p.avif");
+        let source = &crate::fixture("avif-yuv420p.avif");
         let source_info = image_info_at(source, true).expect("the container describes it");
         let Pixels::Planar {
             planes: source_planes,
@@ -3234,7 +3234,7 @@ mod tests {
         // A real sequence header, from a fixture that codes a frame after it,
         // rather than a header this test made up: a bitstream dav1d rejects
         // would be an error for another reason than the one under test.
-        let coded = fixture_payload(Path::new("tests/fixtures/avif-yuv420p.avif"));
+        let coded = fixture_payload(&crate::fixture("avif-yuv420p.avif"));
         let info = info("no-picture.avif", PixelFormat::Yuv444P8, ColorType::Rgb8);
         for (name, payload) in [
             ("an empty payload", Vec::new()),
@@ -3257,7 +3257,7 @@ mod tests {
     /// decode is what lets an `Again` mean "no picture" rather than "not yet".
     #[test]
     fn a_valid_item_hands_its_picture_back_on_the_first_call() {
-        let path = Path::new("tests/fixtures/avif-yuv420p.avif");
+        let path = &crate::fixture("avif-yuv420p.avif");
         let info = image_info_at(path, true).expect("the container describes it");
         let picture = decode_item(&fixture_payload(path), &info).expect("the item is decoded");
         assert_eq!(
@@ -3485,7 +3485,7 @@ mod tests {
                 (2, 3),
             ),
         ] {
-            let path = Path::new("tests/fixtures").join(name);
+            let path = crate::fixture(name);
             let shown_info = image_info_at(&path, true).expect("the container describes it");
             assert_eq!(shown_info.orientation, code, "{name}");
             // Only a yuv container is this reader's, and it hands the stored
@@ -3544,7 +3544,7 @@ mod tests {
                 Orientation::Rotate90FlipH,
             ),
         ] {
-            let path = Path::new("tests/fixtures").join(name);
+            let path = crate::fixture(name);
             let info = image_info_at(&path, true).expect("the container describes it");
             assert_eq!(info.transform, Transform::from_orientation(code), "{name}");
             let decoded = decode(&info, Demand::ALL).expect("the item is decoded");
@@ -3560,7 +3560,7 @@ mod tests {
     /// policy, which is what says the change did not move an unrotated file.
     #[test]
     fn an_unrotated_container_is_unchanged_by_the_rotation_policy() {
-        let path = Path::new("tests/fixtures/orientation-avif-none.avif");
+        let path = &crate::fixture("orientation-avif-none.avif");
         let shown = image_info_at(path, true).expect("the container describes it");
         let stored = image_info_at(path, false).expect("the container describes it");
         assert_eq!(shown.transform, Transform::IDENTITY);
@@ -3573,7 +3573,7 @@ mod tests {
     /// never returning.
     #[test]
     fn the_no_picture_fixture_is_described_and_then_ends_with_an_error() {
-        let path = Path::new("tests/fixtures/avif-no-picture.avif");
+        let path = &crate::fixture("avif-no-picture.avif");
         let info = image_info_at(path, true).expect("the container describes it");
         assert_eq!((info.width, info.height), (3, 2));
         assert_eq!(info.format, PixelFormat::Yuv444P8);

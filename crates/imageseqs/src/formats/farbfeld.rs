@@ -315,10 +315,7 @@ mod tests {
     use crate::decoder::PlaneRows;
 
     fn fixture(name: &str) -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("fixtures")
-            .join(name)
+        crate::fixture(name)
     }
 
     /// Writes bytes to a temp file named for this test process.

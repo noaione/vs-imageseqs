@@ -169,7 +169,6 @@ pub fn probe_segment(
 /// The clip path does not come through here: [`probe_segment`] needs the open the
 /// description was made through, because the container walk that follows reads it
 /// too, and a probe that threw the open away would make the adapters reopen.
-#[cfg(test)]
 pub fn probe(path: &Path, apply_rotation: bool, export_icc_profile: bool) -> Result<ImageInfo> {
     let mut input = Input::open(path)?;
     let mut info = describe(path, apply_rotation, &mut input)?.info;
@@ -391,10 +390,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn fixture(name: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("fixtures")
-            .join(name)
+        crate::fixture(name)
     }
 
     /// An open of a fixture, for the few tests that hand a reader to a module
@@ -1023,7 +1019,7 @@ mod tests {
     /// whether the file has one is reported either way.
     #[test]
     fn an_icc_profile_is_kept_only_when_it_is_exported() {
-        let path = Path::new("tests/fixtures/icc-rgb8.png");
+        let path = &fixture("icc-rgb8.png");
         let kept = probe(path, true, true).expect("the fixture probes");
         assert!(kept.has_icc_profile);
         assert!(kept.icc_profile.is_some());
@@ -1036,7 +1032,7 @@ mod tests {
         assert!(dropped.icc_profile.is_none(), "but its bytes are not kept");
 
         // A file without a profile states that too, whatever was asked for.
-        let plain = Path::new("tests/fixtures/alpha-rgb8.png");
+        let plain = &fixture("alpha-rgb8.png");
         for export in [true, false] {
             let info = probe(plain, true, export).expect("the fixture probes");
             assert!(!info.has_icc_profile, "export={export}");

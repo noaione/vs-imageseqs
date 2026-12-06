@@ -989,7 +989,7 @@ mod tests {
         // And the content wins when there is one: a page under a name that says
         // nothing about it is still this module's. This is the case that was
         // described by the generic decoder and decoded here.
-        assert!(owns(Path::new("tests/fixtures/cicp-rgb8.png")));
+        assert!(owns(&crate::fixture("cicp-rgb8.png")));
     }
 
     /// The reader the walk opened travels into the stream its fill reads from,
@@ -1002,10 +1002,7 @@ mod tests {
     /// writes the right picture is the validator's question, not this one's.
     #[test]
     fn the_stream_carries_the_reader_the_walk_opened() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("fixtures")
-            .join("alpha-rgb8.png");
+        let path = crate::fixture("alpha-rgb8.png");
         let info = image_info_at(&path, true, None)
             .expect("the header is read")
             .expect("a png is taken over");

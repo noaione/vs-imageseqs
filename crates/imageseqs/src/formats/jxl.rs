@@ -834,10 +834,10 @@ mod tests {
 
     /// The 4x3 gray fixture that states orientation 6, whose samples are
     /// `row * 4 + column + 1` in the stored picture.
-    const ORIENTED: &[u8] = include_bytes!("../../tests/fixtures/orientation-6.jxl");
+    const ORIENTED: &[u8] = include_bytes!("../../../../tests/fixtures/orientation-6.jxl");
 
     /// The 3x2 rgba fixture, which states no orientation.
-    const ALPHA: &[u8] = include_bytes!("../../tests/fixtures/alpha-rgba8.jxl");
+    const ALPHA: &[u8] = include_bytes!("../../../../tests/fixtures/alpha-rgba8.jxl");
 
     /// The same picture as [`ORIENTED`], handed out the way the code describes
     /// it: a quarter turn clockwise, so the stored bottom row is the display
@@ -1096,8 +1096,7 @@ mod tests {
         // Both jxl fixtures state the sRGB primaries with the sRGB transfer
         // function, which is primaries 1 and transfer 13, and neither carries an
         // icc profile: a codestream states one or the other, not both.
-        let color =
-            image_info_at(Path::new("tests/fixtures/alpha-rgba8.jxl"), true).expect("the fixture");
+        let color = image_info_at(&crate::fixture("alpha-rgba8.jxl"), true).expect("the fixture");
         assert_eq!(
             color.cicp,
             Some(Cicp {
@@ -1111,8 +1110,7 @@ mod tests {
 
         // A gray colour space is a transfer function and a white point, so it
         // has no primaries to state.
-        let gray = image_info_at(Path::new("tests/fixtures/orientation-6.jxl"), true)
-            .expect("the fixture");
+        let gray = image_info_at(&crate::fixture("orientation-6.jxl"), true).expect("the fixture");
         assert_eq!(
             gray.cicp,
             Some(Cicp {

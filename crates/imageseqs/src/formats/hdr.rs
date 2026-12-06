@@ -578,10 +578,7 @@ mod tests {
     use super::*;
 
     fn fixture(name: &str) -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("fixtures")
-            .join(name)
+        crate::fixture(name)
     }
 
     /// The conversion, against values whose arithmetic is checkable by hand.

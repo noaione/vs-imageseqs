@@ -1883,10 +1883,7 @@ mod tests {
     /// shape and every sample is the entry its index names.
     #[test]
     fn a_palette_is_expanded_into_its_entries() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("fixtures")
-            .join("alpha-jp2-palette.jp2");
+        let path = crate::fixture("alpha-jp2-palette.jp2");
         let info = image_info_at(&path, true).expect("the fixture reads");
         assert_eq!((info.width, info.height), (4, 2));
         assert_eq!(info.format, PixelFormat::Rgb8);
