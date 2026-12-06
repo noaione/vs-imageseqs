@@ -350,6 +350,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 
 [[package]]
+name = "imageseqs-core"
+version = "0.4.2"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -879,10 +886,12 @@ dependencies = [
  "exr",
  "gif",
  "hayro-jpeg2000",
+ "imageseqs-core",
  "jxl",
  "libheif-rs",
  "png",
  "qoi",
+ "thiserror",
  "tiff",
  "vapoursynth4-rs",
  "wpd",

@@ -1,0 +1,17 @@
+[package]
+name = "imageseqs-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Core layout, pixel format, color metadata, and timeline types for imageseqs"
+
+[features]
+# Enables thread-local open and head-read counters on `Input` and `identify`
+# for integration tests in `imageseqs`.
+test-counters = []
+
+[dependencies]
+thiserror.workspace = true

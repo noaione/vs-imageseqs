@@ -19,7 +19,6 @@ pub struct Cicp {
 pub const UNSPECIFIED: u8 = 2;
 
 /// Where chroma samples sit relative to the luma grid.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChromaLocation {
     /// Horizontally co-sited with even luma columns, vertically centered.

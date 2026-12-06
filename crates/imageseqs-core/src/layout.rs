@@ -48,7 +48,6 @@ pub enum ColorType {
 
 impl ColorType {
     /// Bytes one pixel of this layout occupies.
-    #[cfg(test)]
     #[must_use]
     pub const fn bytes_per_pixel(self) -> usize {
         let word = self.bytes_per_sample();
@@ -57,7 +56,6 @@ impl ColorType {
 
     /// Bytes one sample of this layout occupies.
     #[must_use]
-    #[cfg(test)]
     pub const fn bytes_per_sample(self) -> usize {
         match self {
             Self::L8 | Self::La8 | Self::Rgb8 | Self::Rgba8 => 1,
@@ -68,7 +66,6 @@ impl ColorType {
 
     /// Channels one pixel of this layout holds.
     #[must_use]
-    #[cfg(test)]
     pub const fn channels(self) -> usize {
         match self {
             Self::L8 | Self::L16 | Self::L32F => 1,

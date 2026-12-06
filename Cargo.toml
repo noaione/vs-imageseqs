@@ -1,15 +1,31 @@
-[package]
-name = "vs-imageseqs"
+[workspace]
+members = [".", "crates/imageseqs-core"]
+default-members = [".", "crates/imageseqs-core"]
+
+[workspace.package]
 version = "0.4.2"
 edition = "2024"
 authors = ["noaione <noaione@n4o.xyz>"]
 license = "MPL-2.0"
+repository = "https://github.com/noaione/vs-imageseqs"
+rust-version = "1.95.0"
+
+[workspace.dependencies]
+imageseqs-core = { path = "crates/imageseqs-core", version = "0.4.2" }
+thiserror = "2.0.20"
+
+[package]
+name = "vs-imageseqs"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
 readme = "./README.md"
 keywords = ["vapoursynth", "image-reader"]
 description = "Rust-based image sequences reader for VapourSynth"
-repository = "https://github.com/noaione/vs-imageseqs"
+repository.workspace = true
 homepage = "https://github.com/noaione/vs-imageseqs"
-rust-version = "1.95.0"
+rust-version.workspace = true
 
 [lib]
 crate-type = ["cdylib"]
@@ -39,7 +55,8 @@ jxl = { version = "0.8.0", default-features = false, features = [
     "all-simd"
 ] }
 dav1d = { version = "0.12.1", default-features = false }
-thiserror = "2.0.20"
+imageseqs-core.workspace = true
+thiserror.workspace = true
 # A pure-Rust jpeg 2000 decoder: `jpeg2k` and the OpenJPEG sources
 # `openjpeg-sys` compiled needed a C toolchain and a build directory on every
 # platform, and it was the one dependency whose build failed without a
@@ -76,6 +93,9 @@ qoi = { version = "0.4.1", default-features = false, features = ["std"] }
 # `src/formats/webp.rs`, `src/animation/webp.rs` and
 # `docs/improvements/35-wpd-webp-decoder.md`.
 wpd = { git = "https://github.com/halidecx/wpd", rev = "6fa9de20df3eacc5259751573c220ea6a7b03e5b" }
+
+[dev-dependencies]
+imageseqs-core = { workspace = true, features = ["test-counters"] }
 
 [profile.release]
 opt-level = 3

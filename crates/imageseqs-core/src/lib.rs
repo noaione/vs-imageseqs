@@ -1,0 +1,10 @@
+pub mod animation;
+pub mod color;
+pub mod decoder;
+pub mod error;
+pub mod exif;
+pub mod format;
+pub mod identify;
+pub mod layout;
+pub mod pixel;
+pub mod planar;

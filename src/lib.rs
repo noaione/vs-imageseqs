@@ -1,19 +1,15 @@
 mod animation;
 mod clip;
-mod color;
 mod convert;
 mod decoder;
 mod error;
-mod exif;
-mod format;
 mod formats;
-mod layout;
-mod pixel;
-mod planar;
 mod prefetch;
 mod source;
 mod vs_color;
 mod writer;
+
+pub(crate) use imageseqs_core::{color, exif, layout, pixel};
 
 use source::{Read, ReadAlpha};
 use writer::PNGWrite;

@@ -542,7 +542,7 @@ impl Transform {
 /// The eight codes are the symmetry group of the square, in which the two
 /// quarter turns are each other's inverse and every other code is its own. A
 /// stored picture is the displayed one with the inverse applied; see
-/// [`crate::formats::jxl`], which is the one decoder here that applies the code
+/// `formats::jxl`, which is the one decoder here that applies the code
 /// itself.
 #[must_use]
 pub const fn inverse_orientation(orientation: Orientation) -> Orientation {
