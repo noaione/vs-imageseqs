@@ -26,12 +26,14 @@ use crate::layout::ColorType;
 
 use crate::{
     color::Cicp,
-    decoder::{DecodeTimings, DecodedImage, ImageInfo, Pixels, RowSink, RowStream, image_error},
+    decoder::{
+        DecodeTimings, DecodedImage, Demand, ImageInfo, Pixels, RowSink, RowStream, image_error,
+    },
     error::{ImgSeqError, Result},
     exif::orientation_of,
     formats::identify::{self, Format},
     layout::{Orientation, SourceColorType},
-    pixel::{PixelFormat, Transform},
+    pixel::{Palette, PaletteFormat, PixelFormat, Transform},
 };
 
 /// The bytes every png starts with, which is also how a file that is not one is
@@ -374,7 +376,11 @@ fn expanded_type(color_type: ColorType) -> Option<(png::ColorType, png::BitDepth
 /// with the answer, because it is already positioned where the rows start and
 /// [`Rows::fill`] would otherwise open the file a second time and parse the
 /// header again to reach the same place.
-fn walkable(path: &Path, info: &ImageInfo) -> Option<(Walkable, png::Reader<BufReader<File>>)> {
+fn walkable(
+    path: &Path,
+    info: &ImageInfo,
+    preserve_palette: bool,
+) -> Option<(Walkable, png::Reader<BufReader<File>>)> {
     let file = File::open(path).ok()?;
     let mut decoder = png::Decoder::new(BufReader::new(file));
     // The same transformation `image`'s own png decoder sets, so the samples
@@ -385,7 +391,10 @@ fn walkable(path: &Path, info: &ImageInfo) -> Option<(Walkable, png::Reader<BufR
     // An interlaced png arrives one Adam7 pass at a time rather than one
     // picture row at a time, and an animated one holds more than the single
     // picture a still decode means. Both go back to `image`.
-    if header.interlaced || header.animation_control.is_some() {
+    if header.interlaced
+        || header.animation_control.is_some()
+        || (preserve_palette && header.color_type == png::ColorType::Indexed)
+    {
         return None;
     }
     // A palette page the frame wants as r,g,b is expanded here rather than by
@@ -484,7 +493,7 @@ impl std::fmt::Debug for Rows {
 /// Everything refused here is refused for the whole file, not for one frame, so
 /// a sequence of them decides once per path.
 #[inline(never)]
-pub fn stream(info: &ImageInfo) -> Option<Pixels> {
+pub fn stream(info: &ImageInfo, demand: Demand) -> Option<Pixels> {
     if !identify::route_agrees(info.route, Format::Png, &info.path)
         || info.transform != Transform::IDENTITY
     {
@@ -502,7 +511,7 @@ pub fn stream(info: &ImageInfo) -> Option<Pixels> {
     // The colour type has to be one this walk has a layout for, which is the
     // same set `expanded_type` answers for.
     let layout = Layout::of(info.color_type)?;
-    let (header, reader) = walkable(&info.path, info)?;
+    let (header, reader) = walkable(&info.path, info, demand.preserve_palette)?;
     // The probe and this walk have to be describing the same picture, or the
     // frame the clip sized from the probe is not the frame these rows fit. The
     // colour type each source needs is checked by `walkable`, which is the only
@@ -538,11 +547,25 @@ pub fn stream(info: &ImageInfo) -> Option<Pixels> {
 ///
 /// Returns [`ImgSeqError`] when the file is interlaced and cannot be decoded.
 #[inline(never)]
-pub fn decode(info: &ImageInfo) -> Result<Option<DecodedImage>> {
+pub fn decode(info: &ImageInfo, demand: Demand) -> Result<Option<DecodedImage>> {
     if !identify::route_agrees(info.route, Format::Png, &info.path) {
         return Ok(None);
     }
     let open_started = Instant::now();
+    if demand.preserve_palette {
+        let file =
+            File::open(&info.path).map_err(|error| image_error("open", &info.path, error))?;
+        let mut raw_decoder = png::Decoder::new(BufReader::new(file));
+        raw_decoder.set_transformations(png::Transformations::IDENTITY);
+        let mut raw_reader = raw_decoder
+            .read_info()
+            .map_err(|error| image_error("create decoder for", &info.path, error))?;
+        if raw_reader.info().color_type == png::ColorType::Indexed {
+            let open = open_started.elapsed();
+            let decoded = decode_indexed_png(&mut raw_reader, info, open)?;
+            return Ok(Some(decoded));
+        }
+    }
     let file = File::open(&info.path).map_err(|error| image_error("open", &info.path, error))?;
     let mut decoder = png::Decoder::new(BufReader::new(file));
     decoder.set_transformations(png::Transformations::EXPAND);
@@ -600,6 +623,121 @@ pub fn decode(info: &ImageInfo) -> Result<Option<DecodedImage>> {
             read,
         },
     }))
+}
+
+fn decode_indexed_png(
+    reader: &mut png::Reader<BufReader<File>>,
+    info: &ImageInfo,
+    open: Duration,
+) -> Result<DecodedImage> {
+    let png_info = reader.info();
+    let width = png_info.width;
+    let height = png_info.height;
+    if (width, height) != (info.width, info.height) {
+        return Err(image_error(
+            "decode",
+            &info.path,
+            "image dimensions changed after probing",
+        ));
+    }
+    let bits = png_info.bit_depth as usize;
+    if !matches!(bits, 1 | 2 | 4 | 8) {
+        return Err(image_error(
+            "decode",
+            &info.path,
+            format!("unsupported indexed PNG bit depth {bits}"),
+        ));
+    }
+    let plte = png_info
+        .palette
+        .as_deref()
+        .ok_or_else(|| image_error("decode", &info.path, "indexed PNG has no PLTE chunk"))?;
+    if plte.is_empty() || !plte.len().is_multiple_of(3) {
+        return Err(image_error(
+            "decode",
+            &info.path,
+            "indexed PNG has malformed PLTE",
+        ));
+    }
+    let palette = if let Some(trns) = png_info.trns.as_deref() {
+        let count = plte.len() / 3;
+        let mut rgba = Vec::with_capacity(count * 4);
+        for (i, rgb) in plte.as_chunks::<3>().0.iter().enumerate() {
+            rgba.extend_from_slice(rgb);
+            rgba.push(trns.get(i).copied().unwrap_or(255));
+        }
+        Palette::new(PaletteFormat::Rgba8, rgba)?
+    } else {
+        Palette::new(PaletteFormat::Rgb8, plte.to_vec())?
+    };
+
+    let size = reader.output_buffer_size().ok_or_else(|| {
+        ImgSeqError::new(format!(
+            "image '{}' states a picture too large to hold",
+            info.path.display()
+        ))
+    })?;
+    let mut raw = vec![0u8; size];
+    let read_started = Instant::now();
+    let frame_info = reader
+        .next_frame(&mut raw)
+        .map_err(|error| image_error("decode", &info.path, error))?;
+    let read = read_started.elapsed();
+
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = frame_info.line_size;
+    let indices = if bits == 8 && row_bytes == w {
+        raw[..w * h].to_vec()
+    } else {
+        let mut out = Vec::with_capacity(w * h);
+        for y in 0..h {
+            let row = &raw[y * row_bytes..(y + 1) * row_bytes];
+            match bits {
+                8 => out.extend_from_slice(&row[..w]),
+                4 => {
+                    for x in 0..w {
+                        let byte = row[x / 2];
+                        let idx = if x % 2 == 0 { byte >> 4 } else { byte & 0x0F };
+                        out.push(idx);
+                    }
+                }
+                2 => {
+                    for x in 0..w {
+                        let byte = row[x / 4];
+                        let idx = (byte >> (6 - 2 * (x % 4))) & 0b11;
+                        out.push(idx);
+                    }
+                }
+                1 => {
+                    for x in 0..w {
+                        let byte = row[x / 8];
+                        let idx = (byte >> (7 - (x % 8))) & 1;
+                        out.push(idx);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        out
+    };
+
+    Ok(DecodedImage {
+        width,
+        height,
+        format: info.format,
+        transform: info.transform,
+        pixels: Pixels::Indexed {
+            palette,
+            indices: indices.into(),
+        },
+        timings: DecodeTimings {
+            open,
+            metadata: Duration::ZERO,
+            buffer: Duration::ZERO,
+            read,
+        },
+    })
 }
 
 /// Places one decoded row into the planes of the frames of the call.
@@ -1006,7 +1144,9 @@ mod tests {
         let info = image_info_at(&path, true, None)
             .expect("the header is read")
             .expect("a png is taken over");
-        let Pixels::Stream(rows) = stream(&info).expect("this png is walked") else {
+        let Pixels::Stream(rows) =
+            stream(&info, crate::decoder::Demand::ALL).expect("this png is walked")
+        else {
             panic!("a png this module walks streams its rows");
         };
         assert!(

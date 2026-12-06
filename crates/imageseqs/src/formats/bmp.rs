@@ -50,10 +50,12 @@ use std::{
 };
 
 use crate::{
-    decoder::{DecodeTimings, DecodedImage, ImageInfo, Pixels, RowSink, RowStream, image_error},
+    decoder::{
+        DecodeTimings, DecodedImage, Demand, ImageInfo, Pixels, RowSink, RowStream, image_error,
+    },
     error::{ImgSeqError, Result},
     layout::{ColorType, Orientation, SourceColorType},
-    pixel::{PixelFormat, Transform},
+    pixel::{Palette, PaletteFormat, PixelFormat, Transform},
 };
 
 #[cfg(test)]
@@ -779,10 +781,18 @@ impl RowStream for Rows {
 ///
 /// Returns [`ImgSeqError`] when the header cannot be read back.
 #[inline(never)]
-pub fn stream(info: &ImageInfo) -> Result<Option<DecodedImage>> {
+pub fn stream(info: &ImageInfo, demand: Demand) -> Result<Option<DecodedImage>> {
     let Some((header, raster)) = prepare(&info.path)? else {
         return Ok(None);
     };
+    if demand.preserve_palette
+        && matches!(
+            header.image_type,
+            ImageType::Palette | ImageType::Rle4 | ImageType::Rle8
+        )
+    {
+        return Ok(None);
+    }
     Ok(Some(DecodedImage {
         width: info.width,
         height: info.height,
@@ -859,30 +869,88 @@ pub fn pixels(header: &Header, data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn unpack_palette_index(source: &[u8], x: usize, bit_count: u16) -> usize {
+    match bit_count {
+        8 => source[x] as usize,
+        4 => {
+            let byte = source[x / 2];
+            if x.is_multiple_of(2) {
+                (byte >> 4) as usize
+            } else {
+                (byte & 0x0F) as usize
+            }
+        }
+        2 => {
+            let byte = source[x / 4];
+            ((byte >> (6 - 2 * (x % 4))) & 0b11) as usize
+        }
+        _ => {
+            let byte = source[x / 8];
+            ((byte >> (7 - (x % 8))) & 1) as usize
+        }
+    }
+}
+
+/// Decodes a paletted bitmap into raw `u8` indices + [`Palette`].
+pub(crate) fn palette_pixels(header: &Header, data: &[u8]) -> Result<(Palette, Vec<u8>)> {
+    let width = header.width as usize;
+    let height = header.height as usize;
+    let size = width
+        .checked_mul(height)
+        .ok_or_else(|| ImgSeqError::new("the bitmap is too large"))?;
+    let mut out = vec![0u8; size];
+    match header.image_type {
+        ImageType::Rle4 | ImageType::Rle8 => {
+            rle_walk(header, data, |x, target_row, index| {
+                out[target_row * width + x] = u8::try_from(index).unwrap_or(0);
+            })?;
+        }
+        ImageType::Palette => {
+            let row_bits = width * header.bit_count as usize;
+            let row_bytes = row_bits.div_ceil(32) * 4;
+            let needed = row_bytes
+                .checked_mul(height)
+                .ok_or_else(|| ImgSeqError::new("the bitmap is too large"))?;
+            let body = data
+                .get(header.data_offset..header.data_offset + needed)
+                .ok_or_else(|| {
+                    ImgSeqError::new(format!(
+                        "the file holds {} bytes of pixels where the header states {needed}",
+                        data.len().saturating_sub(header.data_offset)
+                    ))
+                })?;
+            for row in 0..height {
+                let source = &body[row * row_bytes..(row + 1) * row_bytes];
+                let target_row = if header.top_down {
+                    row
+                } else {
+                    height - 1 - row
+                };
+                let target = &mut out[target_row * width..(target_row + 1) * width];
+                for (x, slot) in target.iter_mut().enumerate() {
+                    *slot = u8::try_from(unpack_palette_index(source, x, header.bit_count))
+                        .unwrap_or(0);
+                }
+            }
+        }
+        _ => {
+            return Err(ImgSeqError::new("not a paletted bitmap"));
+        }
+    }
+    let mut entries = Vec::with_capacity(header.palette.len() * 3);
+    for rgb in &header.palette {
+        entries.extend_from_slice(rgb);
+    }
+    let palette = Palette::new(PaletteFormat::Rgb8, entries)?;
+    Ok((palette, out))
+}
+
 /// Expands one stored row into its decoded samples.
 fn unpack_row(header: &Header, source: &[u8], target: &mut [u8], width: usize, channels: usize) {
     match header.image_type {
         ImageType::Palette => {
             for x in 0..width {
-                let index = match header.bit_count {
-                    8 => source[x] as usize,
-                    4 => {
-                        let byte = source[x / 2];
-                        if x % 2 == 0 {
-                            (byte >> 4) as usize
-                        } else {
-                            (byte & 0x0F) as usize
-                        }
-                    }
-                    2 => {
-                        let byte = source[x / 4];
-                        ((byte >> (6 - 2 * (x % 4))) & 0b11) as usize
-                    }
-                    _ => {
-                        let byte = source[x / 8];
-                        ((byte >> (7 - (x % 8))) & 1) as usize
-                    }
-                };
+                let index = unpack_palette_index(source, x, header.bit_count);
                 let entry = header.palette.get(index).copied().unwrap_or([0, 0, 0]);
                 target[x * channels..x * channels + 3].copy_from_slice(&entry);
             }
@@ -963,8 +1031,21 @@ fn unpack_row(header: &Header, source: &[u8], target: &mut [u8], width: usize, c
 /// that moves the cursor without writing, and an absolute run of literals.
 fn rle(header: &Header, data: &[u8], out: &mut [u8]) -> Result<()> {
     let width = header.width as usize;
-    let height = header.height as usize;
     let channels = header.channels();
+    rle_walk(header, data, |x, target_row, index| {
+        let at = (target_row * width + x) * channels;
+        let entry = header.palette.get(index).copied().unwrap_or([0, 0, 0]);
+        out[at..at + 3].copy_from_slice(&entry);
+    })
+}
+
+fn rle_walk(
+    header: &Header,
+    data: &[u8],
+    mut place_pixel: impl FnMut(usize, usize, usize),
+) -> Result<()> {
+    let width = header.width as usize;
+    let height = header.height as usize;
     let four_bit = header.image_type == ImageType::Rle4;
 
     let mut cursor = header.data_offset;
@@ -972,7 +1053,7 @@ fn rle(header: &Header, data: &[u8], out: &mut [u8]) -> Result<()> {
     // A run-length bitmap is stored bottom-up unless it says otherwise, and the
     // cursor counts rows from the bottom in that case.
     let mut stored_row = 0usize;
-    let place = |out: &mut [u8], x: usize, row: usize, index: usize| {
+    let mut place = |x: usize, row: usize, index: usize| {
         let target_row = if header.top_down {
             row
         } else {
@@ -981,9 +1062,7 @@ fn rle(header: &Header, data: &[u8], out: &mut [u8]) -> Result<()> {
         if x >= width || target_row >= height {
             return;
         }
-        let at = (target_row * width + x) * channels;
-        let entry = header.palette.get(index).copied().unwrap_or([0, 0, 0]);
-        out[at..at + 3].copy_from_slice(&entry);
+        place_pixel(x, target_row, index);
     };
 
     loop {
@@ -1003,7 +1082,7 @@ fn rle(header: &Header, data: &[u8], out: &mut [u8]) -> Result<()> {
                 } else {
                     value as usize
                 };
-                place(out, x, stored_row, index);
+                place(x, stored_row, index);
                 x += 1;
             }
             continue;
@@ -1048,7 +1127,7 @@ fn rle(header: &Header, data: &[u8], out: &mut [u8]) -> Result<()> {
                     } else {
                         literals[step] as usize
                     };
-                    place(out, x, stored_row, index);
+                    place(x, stored_row, index);
                     x += 1;
                 }
             }
@@ -1147,8 +1226,8 @@ pub fn image_info_headed(
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read or is malformed.
 #[inline(never)]
-pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
-    decode_dib(&info.path, None, info)
+pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
+    decode_dib(&info.path, None, info, demand)
 }
 
 /// Decodes a bitmap, or the bare DIB an icon holds.
@@ -1164,6 +1243,7 @@ pub(crate) fn decode_dib(
     path: &Path,
     payload: Option<&[u8]>,
     info: &ImageInfo,
+    demand: Demand,
 ) -> Result<DecodedImage> {
     let open_started = std::time::Instant::now();
     let owned;
@@ -1193,7 +1273,24 @@ pub(crate) fn decode_dib(
     }
 
     let read_started = std::time::Instant::now();
-    let buffer = pixels(&header, data).map_err(|error| image_error("decode", path, error))?;
+    let pixels = if demand.preserve_palette
+        && matches!(
+            header.image_type,
+            ImageType::Palette | ImageType::Rle4 | ImageType::Rle8
+        ) {
+        let (palette, indices) =
+            palette_pixels(&header, data).map_err(|error| image_error("decode", path, error))?;
+        Pixels::Indexed {
+            palette,
+            indices: indices.into(),
+        }
+    } else {
+        let buffer = pixels(&header, data).map_err(|error| image_error("decode", path, error))?;
+        Pixels::Interleaved {
+            color_type: header.color_type(),
+            buffer: buffer.into(),
+        }
+    };
     let read = read_started.elapsed();
 
     Ok(DecodedImage {
@@ -1201,10 +1298,7 @@ pub(crate) fn decode_dib(
         height: header.height,
         format: info.format,
         transform: info.transform,
-        pixels: Pixels::Interleaved {
-            color_type: header.color_type(),
-            buffer: buffer.into(),
-        },
+        pixels,
         timings: DecodeTimings {
             open,
             metadata: std::time::Duration::ZERO,
@@ -1375,7 +1469,7 @@ mod tests {
             .expect("read")
             .expect("taken over");
         assert_eq!(info.color_type, ColorType::Rgb8);
-        let decoded = decode(&info).expect("the file decodes");
+        let decoded = decode(&info, Demand::ALL).expect("the file decodes");
         let Pixels::Interleaved {
             color_type, buffer, ..
         } = decoded.pixels
@@ -1414,8 +1508,12 @@ mod tests {
             assert_eq!(bare.original_color_type, whole.original_color_type, "{dib}");
             assert_eq!(bare.format, whole.format, "{dib}");
             let (Pixels::Interleaved { buffer: a, .. }, Pixels::Interleaved { buffer: b, .. }) = (
-                decode(&bare).expect("the bare DIB decodes").pixels,
-                decode(&whole).expect("the bitmap decodes").pixels,
+                decode(&bare, Demand::ALL)
+                    .expect("the bare DIB decodes")
+                    .pixels,
+                decode(&whole, Demand::ALL)
+                    .expect("the bitmap decodes")
+                    .pixels,
             ) else {
                 panic!("a bitmap hands out one interleaved buffer");
             };

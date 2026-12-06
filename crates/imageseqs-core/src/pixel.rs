@@ -24,6 +24,179 @@ pub enum SampleType {
     Integer,
     Float,
 }
+/// Sample layout of each entry in a [`Palette`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PaletteFormat {
+    Rgb8,
+    Rgba8,
+    Rgb16,
+    Rgba16,
+}
+
+impl PaletteFormat {
+    /// Target [`ColorType`] produced when expanding indices with this palette.
+    #[must_use]
+    pub const fn color_type(self) -> ColorType {
+        match self {
+            Self::Rgb8 => ColorType::Rgb8,
+            Self::Rgba8 => ColorType::Rgba8,
+            Self::Rgb16 => ColorType::Rgb16,
+            Self::Rgba16 => ColorType::Rgba16,
+        }
+    }
+
+    /// Bytes occupied by one palette entry.
+    #[must_use]
+    pub const fn bytes_per_entry(self) -> usize {
+        self.color_type().bytes_per_pixel()
+    }
+}
+
+/// Colour table of an indexed image (`Pixels::Indexed`).
+///
+/// Entries are packed tightly in [`PaletteFormat`] order (native endianness for
+/// 16-bit entries).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Palette {
+    pub format: PaletteFormat,
+    pub entries: Vec<u8>,
+}
+
+impl Palette {
+    /// Builds a validated palette whose byte length is a whole number of entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImgSeqError`] if `entries` is empty or not divisible by the
+    /// entry byte width.
+    pub fn new(format: PaletteFormat, entries: Vec<u8>) -> Result<Self> {
+        let stride = format.bytes_per_entry();
+        if entries.is_empty() || !entries.len().is_multiple_of(stride) {
+            return Err(ImgSeqError::new(format!(
+                "palette length {} is not a non-empty multiple of {stride} bytes",
+                entries.len()
+            )));
+        }
+        Ok(Self { format, entries })
+    }
+
+    /// Number of entries in this palette.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len() / self.format.bytes_per_entry()
+    }
+
+    /// Whether this palette holds no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Target [`ColorType`] produced when expanding indices with this palette.
+    #[must_use]
+    pub const fn color_type(&self) -> ColorType {
+        self.format.color_type()
+    }
+
+    /// Bytes of entry `index`, if present.
+    #[must_use]
+    pub fn entry(&self, index: usize) -> Option<&[u8]> {
+        let stride = self.format.bytes_per_entry();
+        let start = index.checked_mul(stride)?;
+        self.entries.get(start..start + stride)
+    }
+
+    /// Expands `indices` into an interleaved buffer of [`Self::color_type`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImgSeqError`] when an index exceeds the palette length.
+    pub fn expand_interleaved(&self, indices: &[u8]) -> Result<(ColorType, Vec<u8>)> {
+        let stride = self.format.bytes_per_entry();
+        let count = self.len();
+        let total = indices
+            .len()
+            .checked_mul(stride)
+            .ok_or_else(|| ImgSeqError::new("expanded palette image is too large"))?;
+        let mut out = Vec::with_capacity(total);
+        for &index in indices {
+            let idx = usize::from(index);
+            let Some(entry) = self.entry(idx) else {
+                return Err(ImgSeqError::new(format!(
+                    "palette index {idx} is out of bounds for {count} entries"
+                )));
+            };
+            out.extend_from_slice(entry);
+        }
+        Ok((self.color_type(), out))
+    }
+}
+
+/// Converts CMYK/CMYKA samples (`0 = paper`, `max = full ink`) to RGB/RGBA.
+///
+/// Uses the same `f32` truncation formula as the TIFF CMYK reader:
+/// `(max - ink) * ((max - k) / max)`.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when `color_type` is not CMYK or `pixels.len()` does
+/// not hold whole pixels.
+pub fn cmyk_to_rgb_interleaved(
+    color_type: ColorType,
+    pixels: &[u8],
+) -> Result<(ColorType, Vec<u8>)> {
+    let (target, alpha, sample_bytes) = match color_type {
+        ColorType::Cmyk8 => (ColorType::Rgb8, false, 1usize),
+        ColorType::Cmyka8 => (ColorType::Rgba8, true, 1usize),
+        ColorType::Cmyk16 => (ColorType::Rgb16, false, 2usize),
+        ColorType::Cmyka16 => (ColorType::Rgba16, true, 2usize),
+        other => {
+            return Err(ImgSeqError::new(format!(
+                "cmyk_to_rgb_interleaved expects CMYK color type, got {other:?}"
+            )));
+        }
+    };
+    let in_channels = 4 + usize::from(alpha);
+    let out_channels = 3 + usize::from(alpha);
+    let in_stride = in_channels * sample_bytes;
+    if !pixels.len().is_multiple_of(in_stride) {
+        return Err(ImgSeqError::new(
+            "the separated samples do not hold whole pixels",
+        ));
+    }
+    let out_len = (pixels.len() / in_stride) * out_channels * sample_bytes;
+    let mut out = Vec::with_capacity(out_len);
+    for pixel in pixels.chunks_exact(in_stride) {
+        let black = &pixel[3 * sample_bytes..4 * sample_bytes];
+        for channel in 0..3 {
+            let ink = &pixel[channel * sample_bytes..(channel + 1) * sample_bytes];
+            if sample_bytes == 1 {
+                out.push(ink_to_byte(ink[0], black[0]));
+            } else {
+                let ink = u16::from_ne_bytes([ink[0], ink[1]]);
+                let black = u16::from_ne_bytes([black[0], black[1]]);
+                out.extend_from_slice(&ink_to_word(ink, black).to_ne_bytes());
+            }
+        }
+        if alpha {
+            out.extend_from_slice(&pixel[4 * sample_bytes..5 * sample_bytes]);
+        }
+    }
+    Ok((target, out))
+}
+
+#[inline]
+fn ink_to_byte(ink: u8, black: u8) -> u8 {
+    let factor = 1. - f32::from(black) / 255.;
+    ((255. - f32::from(ink)) * factor) as u8
+}
+
+#[inline]
+fn ink_to_word(ink: u16, black: u16) -> u16 {
+    let factor = 1. - f32::from(black) / 65535.;
+    ((65535. - f32::from(ink)) * factor) as u16
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PixelFormat {
     Gray8,
@@ -83,8 +256,12 @@ impl PixelFormat {
         match color_type {
             ColorType::L8 | ColorType::La8 => Some(Self::Gray8),
             ColorType::L16 | ColorType::La16 => Some(Self::Gray16),
-            ColorType::Rgb8 | ColorType::Rgba8 => Some(Self::Rgb8),
-            ColorType::Rgb16 | ColorType::Rgba16 => Some(Self::Rgb16),
+            ColorType::Rgb8 | ColorType::Rgba8 | ColorType::Cmyk8 | ColorType::Cmyka8 => {
+                Some(Self::Rgb8)
+            }
+            ColorType::Rgb16 | ColorType::Rgba16 | ColorType::Cmyk16 | ColorType::Cmyka16 => {
+                Some(Self::Rgb16)
+            }
             ColorType::Rgb32F | ColorType::Rgba32F => Some(Self::Rgb32F),
             ColorType::La32F => Some(Self::Gray32F),
             ColorType::L32F => Some(Self::Gray32F),
@@ -555,11 +732,7 @@ pub const fn inverse_orientation(orientation: Orientation) -> Orientation {
 
 /// Interleaved channel that carries alpha when the color type has one.
 pub const fn alpha_channel(color_type: ColorType) -> Option<usize> {
-    match color_type {
-        ColorType::La8 | ColorType::La16 | ColorType::La32F => Some(1),
-        ColorType::Rgba8 | ColorType::Rgba16 | ColorType::Rgba32F => Some(3),
-        _ => None,
-    }
+    color_type.alpha_channel()
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -718,12 +891,7 @@ fn frame_depth(target_format: PixelFormat, source: PixelFormat) -> Result<FrameD
 /// [`ColorType::from_image`] answers `None` for one this build does not know.
 #[must_use]
 pub(crate) const fn channel_count(color_type: ColorType) -> usize {
-    match color_type {
-        ColorType::L8 | ColorType::L16 | ColorType::L32F => 1,
-        ColorType::La8 | ColorType::La16 | ColorType::La32F => 2,
-        ColorType::Rgb8 | ColorType::Rgb16 | ColorType::Rgb32F => 3,
-        ColorType::Rgba8 | ColorType::Rgba16 | ColorType::Rgba32F => 4,
-    }
+    color_type.channels()
 }
 
 /// Validated shape of one interleaved decoder buffer.
@@ -1256,6 +1424,19 @@ pub fn write_planar(
     pixels: &[u8],
     transform: Transform,
 ) -> Result<WriteTimings> {
+    if color_type.is_cmyk() {
+        let _ = image_layout(color_type, width, height, pixels)?;
+        let (rgb_type, rgb_pixels) = cmyk_to_rgb_interleaved(color_type, pixels)?;
+        return write_planar(
+            target,
+            target_format,
+            rgb_type,
+            width,
+            height,
+            &rgb_pixels,
+            transform,
+        );
+    }
     let layout = image_layout(color_type, width, height, pixels)?;
     let frame_planes =
         i32::try_from(target_format.plane_count()).expect("pixel format plane count fits in i32");
@@ -1610,6 +1791,12 @@ pub fn write_alpha(
         (2, Some(3)) => {
             write_alpha_plane::<u16, 4, 3>(target, &layout, pixels, transform, depth.shift)?;
         }
+        (1, Some(4)) => {
+            write_alpha_plane::<u8, 5, 4>(target, &layout, pixels, transform, depth.shift)?;
+        }
+        (2, Some(4)) => {
+            write_alpha_plane::<u16, 5, 4>(target, &layout, pixels, transform, depth.shift)?;
+        }
         (4, Some(3)) => {
             write_alpha_plane::<f32, 4, 3>(target, &layout, pixels, transform, depth.shift)?;
         }
@@ -1673,9 +1860,9 @@ fn fill_alpha_plane<T: Sample>(
 #[cfg(test)]
 mod tests {
     use super::{
-        ColorFamily, PixelFormat, SampleType, TRANSFORM_BLOCK, Transform, alpha_channel,
-        extract_channel, for_each_block, image_layout, inverse_orientation, planes_to_write,
-        reverse_samples,
+        ColorFamily, Palette, PaletteFormat, PixelFormat, SampleType, TRANSFORM_BLOCK, Transform,
+        alpha_channel, cmyk_to_rgb_interleaved, extract_channel, for_each_block, image_layout,
+        inverse_orientation, planes_to_write, reverse_samples,
     };
     use crate::layout::{ColorType, Orientation};
 
@@ -2239,5 +2426,65 @@ mod tests {
             };
             assert_eq!(format.name(), format!("YUV{family}P{depth}"), "{name}");
         }
+    }
+
+    #[test]
+    fn palette_expands_rgb_and_rgba_at_eight_and_sixteen_bits() {
+        let palette8 = Palette::new(PaletteFormat::Rgba8, vec![10, 20, 30, 255, 40, 50, 60, 128])
+            .expect("palette builds");
+        let (ct8, expanded8) = palette8
+            .expand_interleaved(&[1, 0, 1])
+            .expect("indices expand");
+        assert_eq!(ct8, ColorType::Rgba8);
+        assert_eq!(
+            expanded8,
+            vec![40, 50, 60, 128, 10, 20, 30, 255, 40, 50, 60, 128]
+        );
+        assert!(palette8.expand_interleaved(&[2]).is_err());
+
+        let mut raw16 = Vec::new();
+        for sample in [100u16, 200, 300, 1000, 2000, 3000] {
+            raw16.extend_from_slice(&sample.to_ne_bytes());
+        }
+        let palette16 = Palette::new(PaletteFormat::Rgb16, raw16).expect("palette builds");
+        let (ct16, expanded16) = palette16
+            .expand_interleaved(&[1, 0])
+            .expect("indices expand");
+        assert_eq!(ct16, ColorType::Rgb16);
+        let mut expected16 = Vec::new();
+        for sample in [1000u16, 2000, 3000, 100, 200, 300] {
+            expected16.extend_from_slice(&sample.to_ne_bytes());
+        }
+        assert_eq!(expanded16, expected16);
+    }
+
+    #[test]
+    fn cmyk_converts_with_expected_precision_and_alpha() {
+        // 8-bit CMYK preserves exact f32 truncation semantics:
+        // ink = 64, k = 128 -> factor = 1.0 - 128/255 = 0.49803922, (255 - 64) * factor = 95.125 -> 95
+        let (ct, rgb) =
+            cmyk_to_rgb_interleaved(ColorType::Cmyk8, &[64, 0, 255, 128]).expect("cmyk8 converts");
+        assert_eq!(ct, ColorType::Rgb8);
+        assert_eq!(rgb, vec![95, 126, 0]);
+
+        let (ct, rgba) = cmyk_to_rgb_interleaved(ColorType::Cmyka8, &[64, 0, 255, 128, 77])
+            .expect("cmyka8 converts");
+        assert_eq!(ct, ColorType::Rgba8);
+        assert_eq!(rgba, vec![95, 126, 0, 77]);
+
+        let mut cmyka16 = Vec::new();
+        for sample in [0u16, 65535, 32768, 0, 4242] {
+            cmyka16.extend_from_slice(&sample.to_ne_bytes());
+        }
+        let (ct, rgba16) =
+            cmyk_to_rgb_interleaved(ColorType::Cmyka16, &cmyka16).expect("cmyka16 converts");
+        assert_eq!(ct, ColorType::Rgba16);
+        let samples: Vec<u16> = rgba16
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_ne_bytes(c))
+            .collect();
+        assert_eq!(samples, vec![65535, 0, 32767, 4242]);
     }
 }

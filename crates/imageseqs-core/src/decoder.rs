@@ -9,7 +9,7 @@ use crate::{
     error::{ImgSeqError, Result},
     identify::Format,
     layout::{ColorType, Orientation, SourceColorType},
-    pixel::{PixelFormat, Transform},
+    pixel::{Palette, PixelFormat, Transform},
 };
 
 /// What one decode has to produce.
@@ -23,14 +23,32 @@ use crate::{
 pub struct Demand {
     /// Whether the alpha plane is needed.
     pub alpha: bool,
+    /// Whether CMYK/CMYKA sources should be returned raw rather than converted to RGB.
+    pub preserve_cmyk: bool,
+    /// Whether indexed palette sources should be returned as [`Pixels::Indexed`]
+    /// rather than expanded to RGB/RGBA.
+    pub preserve_palette: bool,
 }
 
 impl Demand {
-    /// Everything a decode can produce, which is what a call that hands out the
-    /// alpha clip needs.
-    pub const ALL: Self = Self { alpha: true };
+    /// Everything a decode can produce in VapourSynth-compatible formats (with alpha).
+    pub const ALL: Self = Self {
+        alpha: true,
+        preserve_cmyk: false,
+        preserve_palette: false,
+    };
     /// The colour planes alone, for a call that hands out no alpha clip.
-    pub const COLOR: Self = Self { alpha: false };
+    pub const COLOR: Self = Self {
+        alpha: false,
+        preserve_cmyk: false,
+        preserve_palette: false,
+    };
+    /// Raw decoded representation including alpha, CMYK, and indexed palettes.
+    pub const RAW: Self = Self {
+        alpha: true,
+        preserve_cmyk: true,
+        preserve_palette: true,
+    };
 }
 
 #[derive(Clone, Debug)]
@@ -340,6 +358,12 @@ pub enum Pixels {
     },
     /// A decode that hands each row to the frame it belongs in.
     Stream(Box<dyn RowStream>),
+    /// An indexed palette image: one `u8` index per pixel and a [`Palette`]
+    /// color lookup table.
+    Indexed {
+        palette: Palette,
+        indices: Arc<[u8]>,
+    },
 }
 
 impl Clone for Pixels {
@@ -367,6 +391,10 @@ impl Clone for Pixels {
                 plane_stride: *plane_stride,
             },
             Self::Stream(stream) => Self::Stream(stream.duplicate()),
+            Self::Indexed { palette, indices } => Self::Indexed {
+                palette: palette.clone(),
+                indices: indices.clone(),
+            },
         }
     }
 }
@@ -416,6 +444,16 @@ impl PartialEq for Pixels {
                     && left_row_stride == right_row_stride
                     && left_plane_stride == right_plane_stride
             }
+            (
+                Self::Indexed {
+                    palette: left_palette,
+                    indices: left_indices,
+                },
+                Self::Indexed {
+                    palette: right_palette,
+                    indices: right_indices,
+                },
+            ) => left_palette == right_palette && left_indices == right_indices,
             _ => false,
         }
     }

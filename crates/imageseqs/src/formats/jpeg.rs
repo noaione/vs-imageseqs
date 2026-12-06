@@ -43,7 +43,7 @@ use zune_jpeg::JpegDecoder;
 /// the convenience of having the bytes to hand.
 use crate::{
     color::Cicp,
-    decoder::{DecodeTimings, DecodedImage, ImageInfo, Pixels, image_error},
+    decoder::{DecodeTimings, DecodedImage, Demand, ImageInfo, Pixels, image_error},
     error::{ImgSeqError, Result},
     exif::orientation_of,
     layout::{ColorType, Orientation, SourceColorType},
@@ -70,6 +70,8 @@ struct Header {
     source: SourceColorType,
     /// The output format the colour clip is written as.
     format: PixelFormat,
+    /// The colour space the file stores before conversion.
+    in_colorspace: ColorSpace,
     /// The colour space to ask the decoder for, which follows the source
     /// because the buffer and the layout have to agree on the channel count.
     out_colorspace: ColorSpace,
@@ -211,6 +213,7 @@ fn header<T: ZByteReaderTrait>(decoder: &JpegDecoder<T>, path: &Path) -> Result<
         color_type,
         source: label,
         format,
+        in_colorspace: source,
         out_colorspace,
         has_icc_profile: icc_profile.is_some(),
         icc_profile,
@@ -260,7 +263,7 @@ fn info(path: &Path, header: &Header, apply_rotation: bool) -> ImageInfo {
 /// Returns [`ImgSeqError`] when the file cannot be read, no longer matches what
 /// it probed as, or cannot be decoded.
 #[inline(never)]
-pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
+pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     let open_started = Instant::now();
     let mut decoder = read_headers(ZCursor::new(read_file(&info.path)?), &info.path)?;
     let open = open_started.elapsed();
@@ -290,14 +293,17 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     let metadata = metadata_started.elapsed();
 
     let layout_started = Instant::now();
+    let preserve_cmyk =
+        demand.preserve_cmyk && matches!(header.in_colorspace, ColorSpace::CMYK | ColorSpace::YCCK);
+    let (out_colorspace, color_type) = if preserve_cmyk {
+        (header.in_colorspace, ColorType::Cmyk8)
+    } else {
+        (header.out_colorspace, header.color_type)
+    };
     // The requested output has to match the layout the probe recorded, because
     // the two decide different things: the layout says how many channels the
     // writer will read and this says how many the decoder writes.
-    decoder.set_options(
-        decoder
-            .options()
-            .jpeg_set_out_colorspace(header.out_colorspace),
-    );
+    decoder.set_options(decoder.options().jpeg_set_out_colorspace(out_colorspace));
     let size = decoder.output_buffer_size().ok_or_else(|| {
         image_error(
             "decode",
@@ -312,6 +318,32 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     decoder
         .decode_into(&mut pixels)
         .map_err(|error| image_error("decode", &info.path, error))?;
+    if preserve_cmyk {
+        match header.in_colorspace {
+            ColorSpace::CMYK => {
+                for byte in &mut pixels {
+                    *byte = 255 - *byte;
+                }
+            }
+            ColorSpace::YCCK => {
+                for px in pixels.as_chunks_mut::<4>().0 {
+                    let y = f32::from(px[0]);
+                    let cb = f32::from(px[1]) - 128.0;
+                    let cr = f32::from(px[2]) - 128.0;
+                    let r = (y + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+                    let g = (y - 0.344136 * cb - 0.714136 * cr)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    let b = (y + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
+                    px[0] = 255 - r;
+                    px[1] = 255 - g;
+                    px[2] = 255 - b;
+                    px[3] = 255 - px[3];
+                }
+            }
+            _ => {}
+        }
+    }
     let read = read_started.elapsed();
 
     Ok(DecodedImage {
@@ -320,7 +352,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
         format: info.format,
         transform: info.transform,
         pixels: Pixels::Interleaved {
-            color_type: header.color_type,
+            color_type,
             buffer: pixels.into(),
         },
         timings: DecodeTimings {

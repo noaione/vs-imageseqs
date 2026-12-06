@@ -44,6 +44,14 @@ pub enum ColorType {
     L32F,
     /// One `f32` gray sample and an `f32` alpha sample.
     La32F,
+    /// Four eight-bit cyan, magenta, yellow, and key (black) samples per pixel.
+    Cmyk8,
+    /// Four eight-bit CMYK samples and an eight-bit alpha sample per pixel.
+    Cmyka8,
+    /// Four sixteen-bit cyan, magenta, yellow, and key (black) samples per pixel.
+    Cmyk16,
+    /// Four sixteen-bit CMYK samples and a sixteen-bit alpha sample per pixel.
+    Cmyka16,
 }
 
 impl ColorType {
@@ -58,8 +66,8 @@ impl ColorType {
     #[must_use]
     pub const fn bytes_per_sample(self) -> usize {
         match self {
-            Self::L8 | Self::La8 | Self::Rgb8 | Self::Rgba8 => 1,
-            Self::L16 | Self::La16 | Self::Rgb16 | Self::Rgba16 => 2,
+            Self::L8 | Self::La8 | Self::Rgb8 | Self::Rgba8 | Self::Cmyk8 | Self::Cmyka8 => 1,
+            Self::L16 | Self::La16 | Self::Rgb16 | Self::Rgba16 | Self::Cmyk16 | Self::Cmyka16 => 2,
             Self::Rgb32F | Self::Rgba32F | Self::La32F | Self::L32F => 4,
         }
     }
@@ -71,7 +79,8 @@ impl ColorType {
             Self::L8 | Self::L16 | Self::L32F => 1,
             Self::La8 | Self::La16 | Self::La32F => 2,
             Self::Rgb8 | Self::Rgb16 | Self::Rgb32F => 3,
-            Self::Rgba8 | Self::Rgba16 | Self::Rgba32F => 4,
+            Self::Rgba8 | Self::Rgba16 | Self::Rgba32F | Self::Cmyk8 | Self::Cmyk16 => 4,
+            Self::Cmyka8 | Self::Cmyka16 => 5,
         }
     }
 
@@ -81,7 +90,15 @@ impl ColorType {
         match self {
             Self::La8 | Self::La16 | Self::La32F => Some(1),
             Self::Rgba8 | Self::Rgba16 | Self::Rgba32F => Some(3),
-            Self::L8 | Self::L16 | Self::Rgb8 | Self::Rgb16 | Self::Rgb32F | Self::L32F => None,
+            Self::Cmyka8 | Self::Cmyka16 => Some(4),
+            Self::L8
+            | Self::L16
+            | Self::Rgb8
+            | Self::Rgb16
+            | Self::Rgb32F
+            | Self::L32F
+            | Self::Cmyk8
+            | Self::Cmyk16 => None,
         }
     }
 
@@ -89,6 +106,15 @@ impl ColorType {
     #[must_use]
     pub const fn has_alpha(self) -> bool {
         self.alpha_channel().is_some()
+    }
+
+    /// Whether a pixel of this layout stores CMYK inks.
+    #[must_use]
+    pub const fn is_cmyk(self) -> bool {
+        matches!(
+            self,
+            Self::Cmyk8 | Self::Cmyka8 | Self::Cmyk16 | Self::Cmyka16
+        )
     }
 }
 
@@ -194,26 +220,15 @@ impl SourceColorType {
             ColorType::Rgba32F => Self::Rgba32F,
             ColorType::La32F => Self::La32F,
             ColorType::L32F => Self::L32F,
+            ColorType::Cmyk8 | ColorType::Cmyka8 => Self::Cmyk8,
+            ColorType::Cmyk16 | ColorType::Cmyka16 => Self::Cmyk16,
         }
     }
 }
 
 impl From<ColorType> for SourceColorType {
     fn from(color_type: ColorType) -> Self {
-        match color_type {
-            ColorType::L8 => Self::L8,
-            ColorType::La8 => Self::La8,
-            ColorType::Rgb8 => Self::Rgb8,
-            ColorType::Rgba8 => Self::Rgba8,
-            ColorType::L16 => Self::L16,
-            ColorType::La16 => Self::La16,
-            ColorType::Rgb16 => Self::Rgb16,
-            ColorType::Rgba16 => Self::Rgba16,
-            ColorType::Rgb32F => Self::Rgb32F,
-            ColorType::Rgba32F => Self::Rgba32F,
-            ColorType::La32F => Self::La32F,
-            ColorType::L32F => Self::L32F,
-        }
+        Self::from_color_type(color_type)
     }
 }
 

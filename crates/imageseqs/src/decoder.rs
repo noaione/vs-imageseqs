@@ -31,18 +31,20 @@ fn format_decoder(info: &ImageInfo, demand: Demand) -> Option<Result<DecodedImag
         Some(Format::Heif) => formats::heif::decode(info, demand),
         Some(Format::Webp) => formats::webp::decode(info),
         Some(Format::Jxl) => formats::jxl::decode(info),
-        Some(Format::Jp2) => formats::jp2::decode(info),
-        Some(Format::Jpeg) => formats::jpeg::decode(info),
+        Some(Format::Jp2) => formats::jp2::decode(info, demand),
+        Some(Format::Jpeg) => formats::jpeg::decode(info, demand),
         Some(Format::Qoi) => formats::qoi::decode(info),
         // Farbfeld has one spelling and no compression, so its rows
         // go straight into the frame and there is no buffered shape left.
         Some(Format::Farbfeld) => formats::farbfeld::stream(info),
         // Three of these walk their own rows straight into the frame when they
         // can, and fall back to the whole buffer when they cannot.
-        Some(Format::Bmp) => formats::bmp::stream(info).and_then(|streamed| match streamed {
-            Some(ready) => Ok(ready),
-            None => formats::bmp::decode(info),
-        }),
+        Some(Format::Bmp) => {
+            formats::bmp::stream(info, demand).and_then(|streamed| match streamed {
+                Some(ready) => Ok(ready),
+                None => formats::bmp::decode(info, demand),
+            })
+        }
         Some(Format::Ico) => formats::ico::decode(info),
         Some(Format::Tga) => formats::tga::stream(info).and_then(|streamed| match streamed {
             Some(ready) => Ok(ready),
@@ -53,7 +55,7 @@ fn format_decoder(info: &ImageInfo, demand: Demand) -> Option<Result<DecodedImag
             Some(ready) => Ok(ready),
             None => formats::pnm::decode(info),
         }),
-        Some(Format::Tiff) => formats::tiff::decode(info),
+        Some(Format::Tiff) => formats::tiff::decode(info, demand),
         Some(Format::Hdr) => formats::hdr::decode(info),
         Some(Format::Exr) => formats::exr::decode(info),
         // A png and a gif are the two the tail of [`decode`] owns: the png row
@@ -356,7 +358,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     // one pass over the picture instead of the two a whole buffer costs. The
     // timings come from the walk, which is where the read happens, so the ones
     // below are a placeholder for a file this branch does not take.
-    if let Some(pixels) = formats::png::stream(info) {
+    if let Some(pixels) = formats::png::stream(info, demand) {
         return Ok(DecodedImage {
             width: info.width,
             height: info.height,
@@ -370,7 +372,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     // over one pass at a time rather than one picture row at a time. It is decoded
     // whole here, with the same crate call the generic decoder would have made, so
     // the picture is the same and the dependency is not asked for it.
-    if let Some(decoded) = formats::png::decode(info)? {
+    if let Some(decoded) = formats::png::decode(info, demand)? {
         return Ok(decoded);
     }
     Err(ImgSeqError::new(format!(
@@ -381,13 +383,10 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
 
 #[cfg(test)]
 mod tests {
-    use super::probe;
-    use std::path::Path;
-
-    use super::probe_segment;
+    use super::{Demand, Pixels, decode, probe, probe_segment};
     use crate::animation::Rate;
     use crate::layout::{ColorType, SourceColorType};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn fixture(name: &str) -> PathBuf {
         crate::fixture(name)
@@ -1037,6 +1036,137 @@ mod tests {
             let info = probe(plain, true, export).expect("the fixture probes");
             assert!(!info.has_icc_profile, "export={export}");
             assert!(info.icc_profile.is_none(), "export={export}");
+        }
+    }
+
+    #[test]
+    fn raw_demand_exposes_cmyk_and_indexed_palettes_and_matches_rgb_expansion() {
+        for (name, expected_ct) in [
+            ("tiff-cmyk8.tiff", ColorType::Cmyk8),
+            ("tiff-cmyka8.tiff", ColorType::Cmyka8),
+            ("tiff-cmyk16.tiff", ColorType::Cmyk16),
+        ] {
+            let info = probe(&fixture(name), true, false).expect("cmyk probes");
+            let raw = decode(&info, Demand::RAW).expect("raw cmyk decodes");
+            let rgb = decode(&info, Demand::ALL).expect("rgb cmyk decodes");
+            let Pixels::Interleaved { color_type, buffer } = raw.pixels else {
+                panic!("{name}: expected interleaved cmyk");
+            };
+            assert_eq!(color_type, expected_ct, "{name}");
+            let (converted_ct, converted) =
+                crate::pixel::cmyk_to_rgb_interleaved(color_type, &buffer)
+                    .expect("cmyk expands to rgb");
+            let Pixels::Interleaved {
+                color_type: rgb_ct,
+                buffer: rgb_buf,
+            } = rgb.pixels
+            else {
+                panic!("{name}: expected interleaved rgb");
+            };
+            assert_eq!(converted_ct, rgb_ct, "{name}");
+            assert_eq!(converted.as_slice(), &*rgb_buf, "{name}");
+        }
+
+        for name in [
+            "png-palette8.png",
+            "png-palette256.png",
+            "png-interlaced-palette8.png",
+            "tiff-palette.tiff",
+            "alpha-jp2-palette.jp2",
+        ] {
+            let info = probe(&fixture(name), true, false).expect("palette probes");
+            let raw = decode(&info, Demand::RAW).expect("raw palette decodes");
+            let rgb = decode(&info, Demand::ALL).expect("rgb palette decodes");
+            let Pixels::Indexed { palette, indices } = raw.pixels else {
+                panic!("{name}: expected indexed palette");
+            };
+            let (expanded_ct, expanded) = palette
+                .expand_interleaved(&indices)
+                .expect("palette expands");
+            match rgb.pixels {
+                Pixels::Interleaved {
+                    color_type: rgb_ct,
+                    buffer: rgb_buf,
+                } => {
+                    assert_eq!(expanded_ct, rgb_ct, "{name}");
+                    assert_eq!(expanded.as_slice(), &*rgb_buf, "{name}");
+                }
+                Pixels::Stream(mut rows) => {
+                    use crate::decoder::{PlaneRows, RowSink};
+                    use crate::pixel::{Transform, write_alpha, write_planar};
+
+                    let width = info.width as usize;
+                    let height = info.height as usize;
+                    let sample_bytes = expanded_ct.bytes_per_sample();
+                    let row_bytes = width * sample_bytes;
+                    let channels = info.format.plane_count();
+                    let mut stream_planes = vec![vec![0u8; row_bytes * height]; channels];
+                    let has_alpha = expanded_ct.alpha_channel().is_some();
+                    let mut stream_alpha = has_alpha.then(|| vec![0u8; row_bytes * height]);
+                    {
+                        let colour = stream_planes
+                            .iter_mut()
+                            .map(|bytes| PlaneRows {
+                                bytes,
+                                stride: row_bytes,
+                                row_bytes,
+                            })
+                            .collect();
+                        let alpha = stream_alpha.as_mut().map(|bytes| {
+                            vec![PlaneRows {
+                                bytes,
+                                stride: row_bytes,
+                                row_bytes,
+                            }]
+                        });
+                        rows.fill(RowSink { colour, alpha }).expect("stream fills");
+                    }
+
+                    let mut expanded_planes = vec![vec![0u8; row_bytes * height]; channels];
+                    {
+                        let mut targets: Vec<_> = expanded_planes
+                            .iter_mut()
+                            .map(|bytes| PlaneRows {
+                                bytes,
+                                stride: row_bytes,
+                                row_bytes,
+                            })
+                            .collect();
+                        write_planar(
+                            &mut targets,
+                            info.format,
+                            expanded_ct,
+                            info.width,
+                            info.height,
+                            &expanded,
+                            Transform::IDENTITY,
+                        )
+                        .expect("write_planar");
+                    }
+                    assert_eq!(expanded_planes, stream_planes, "{name} colour planes");
+
+                    if let Some(stream_alpha) = stream_alpha {
+                        let mut expanded_alpha = vec![0u8; row_bytes * height];
+                        let mut alpha_targets = [PlaneRows {
+                            bytes: &mut expanded_alpha,
+                            stride: row_bytes,
+                            row_bytes,
+                        }];
+                        write_alpha(
+                            &mut alpha_targets,
+                            info.format.alpha_format(),
+                            expanded_ct,
+                            info.width,
+                            info.height,
+                            &expanded,
+                            Transform::IDENTITY,
+                        )
+                        .expect("write_alpha");
+                        assert_eq!(expanded_alpha, stream_alpha, "{name} alpha plane");
+                    }
+                }
+                other => panic!("{name}: unexpected pixels variant {other:?}"),
+            }
         }
     }
 }

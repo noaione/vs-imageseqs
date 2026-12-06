@@ -801,6 +801,7 @@ mod tests {
                 // A stream holds no pixels of its own, so this synthetic
                 // payload has nothing to report for one.
                 Pixels::Stream(_) => 0,
+                Pixels::Indexed { palette, indices } => palette.entries.len() + indices.len(),
             }
         }
     }

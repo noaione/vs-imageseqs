@@ -30,9 +30,9 @@ use hayro_jpeg2000::{ComponentData, DecodeSettings, DecoderContext, Image};
 
 use crate::{
     color::{Cicp, UNSPECIFIED},
-    decoder::{DecodeTimings, DecodedImage, ImageInfo, Pixels, image_error},
+    decoder::{DecodeTimings, DecodedImage, Demand, ImageInfo, Pixels, image_error},
     error::{ImgSeqError, Result},
-    pixel::{PixelFormat, Transform},
+    pixel::{Palette as IndexedPalette, PaletteFormat, PixelFormat, Transform},
 };
 
 const JP2_SIGNATURE: [u8; 12] = [0, 0, 0, 12, b'j', b'P', b' ', b' ', 0x0d, 0x0a, 0x87, 0x0a];
@@ -155,7 +155,7 @@ pub fn image_info_at(path: &Path, apply_rotation: bool) -> Result<ImageInfo> {
 
 /// Decode a JPEG 2000 image into an interleaved buffer or its coded yuv planes.
 #[inline(never)]
-pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
+pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     let open_started = Instant::now();
     let mut data =
         std::fs::read(&info.path).map_err(|error| image_error("open", &info.path, error))?;
@@ -231,7 +231,12 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
         ));
     }
     let pixels = if let Some(palette) = &header.palette {
-        palette_buffer(components, &header, palette, &info.path)?
+        if demand.preserve_palette && palette.values.len() / usize::from(palette.components) <= 256
+        {
+            palette_indexed(components, &header, palette, &info.path)?
+        } else {
+            palette_buffer(components, &header, palette, &info.path)?
+        }
     } else if format.color_family() == crate::pixel::ColorFamily::Yuv {
         decode_yuv(components, &header, format, &info.path)?
     } else {
@@ -681,6 +686,68 @@ fn check_decoded_header(components: &[ComponentData], header: &Header, path: &Pa
 ///
 /// Returns [`ImgSeqError`] for a page whose index component is missing or empty
 /// and for an index past the end of the palette.
+fn palette_indexed(
+    components: &[ComponentData],
+    header: &Header,
+    palette: &Palette,
+    path: &Path,
+) -> Result<Pixels> {
+    let Some(index) = components.first() else {
+        return Err(image_error(
+            "decode",
+            path,
+            "the palette page holds no index component",
+        ));
+    };
+    let width = usize::try_from(header.width).unwrap_or(0);
+    let height = usize::try_from(header.height).unwrap_or(0);
+    let samples = width.saturating_mul(height);
+    if samples == 0 || index.samples().len() < samples {
+        return Err(image_error(
+            "decode",
+            path,
+            "the palette page has no pixels",
+        ));
+    }
+    let channels = usize::from(palette.components);
+    let wide = palette.bits == 16;
+    let entry_count = palette.values.len() / channels;
+    let mut indices = Vec::with_capacity(samples);
+    for sample in &index.samples()[..samples] {
+        let idx = sample.round().max(0.0) as usize;
+        if idx >= entry_count {
+            return Err(image_error(
+                "decode",
+                path,
+                "a palette index is past the end of the palette",
+            ));
+        }
+        indices.push(
+            u8::try_from(idx)
+                .map_err(|_| image_error("decode", path, "palette index does not fit in u8"))?,
+        );
+    }
+    let mut entries = Vec::with_capacity(palette.values.len() * if wide { 2 } else { 1 });
+    for value in &palette.values {
+        if wide {
+            entries.extend_from_slice(&u16::try_from(*value).unwrap_or(u16::MAX).to_ne_bytes());
+        } else {
+            entries.push(u8::try_from(*value).unwrap_or(u8::MAX));
+        }
+    }
+    let format = match (channels, wide) {
+        (3, false) => PaletteFormat::Rgb8,
+        (3, true) => PaletteFormat::Rgb16,
+        (4, false) => PaletteFormat::Rgba8,
+        _ => PaletteFormat::Rgba16,
+    };
+    let palette = IndexedPalette::new(format, entries)?;
+    Ok(Pixels::Indexed {
+        palette,
+        indices: indices.into(),
+    })
+}
+
 fn palette_buffer(
     components: &[ComponentData],
     header: &Header,
@@ -742,12 +809,7 @@ fn palette_buffer(
 
 /// The channels one pixel of a layout holds.
 fn channel_count(color_type: ColorType) -> usize {
-    match color_type {
-        ColorType::L8 | ColorType::L16 | ColorType::L32F => 1,
-        ColorType::La8 | ColorType::La16 | ColorType::La32F => 2,
-        ColorType::Rgb8 | ColorType::Rgb16 | ColorType::Rgb32F => 3,
-        ColorType::Rgba8 | ColorType::Rgba16 | ColorType::Rgba32F => 4,
-    }
+    color_type.channels()
 }
 
 /// Whether a layout stores its samples in a sixteen bit word.
@@ -1887,7 +1949,7 @@ mod tests {
         let info = image_info_at(&path, true).expect("the fixture reads");
         assert_eq!((info.width, info.height), (4, 2));
         assert_eq!(info.format, PixelFormat::Rgb8);
-        let decoded = decode(&info).expect("the palette page decodes");
+        let decoded = decode(&info, Demand::ALL).expect("the palette page decodes");
         let Pixels::Interleaved { buffer, .. } = decoded.pixels else {
             panic!("a palette page is handed out as one interleaved buffer");
         };

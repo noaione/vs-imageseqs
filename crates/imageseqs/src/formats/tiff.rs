@@ -49,10 +49,10 @@ use std::{fs::File, io::BufReader, path::Path};
 
 use crate::{
     color::Cicp,
-    decoder::{DecodeTimings, DecodedImage, ImageInfo, Pixels, image_error},
+    decoder::{DecodeTimings, DecodedImage, Demand, ImageInfo, Pixels, image_error},
     error::{ImgSeqError, Result},
     layout::{ColorType, Orientation, SourceColorType},
-    pixel::{PixelFormat, Transform},
+    pixel::{Palette, PaletteFormat, PixelFormat, Transform, cmyk_to_rgb_interleaved},
 };
 
 /// What a header's colour type says the samples are.
@@ -967,7 +967,7 @@ pub fn image_info_at(
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read or is malformed.
 #[inline(never)]
-pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
+pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     let open_started = std::time::Instant::now();
     let data = std::fs::read(&info.path).map_err(|error| image_error("open", &info.path, error))?;
     let open = open_started.elapsed();
@@ -1044,6 +1044,26 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     // A palette and a WebP strip are both read here rather than by the decoder: the
     // crate refuses the photometric of the first and has no reader for the
     // compression of the second.
+    if let Some(bits) = layout.palette
+        && demand.preserve_palette
+        && bits <= 8
+    {
+        let pixels = palette_indexed(&mut decoder, &data, &info.path, width, height, bits)?;
+        let read = read_started.elapsed();
+        return Ok(DecodedImage {
+            width,
+            height,
+            format: info.format,
+            transform: info.transform,
+            pixels,
+            timings: DecodeTimings {
+                open,
+                metadata: std::time::Duration::ZERO,
+                buffer: std::time::Duration::ZERO,
+                read,
+            },
+        });
+    }
     let mut buffer = if let Some(bits) = layout.palette {
         palette_buffer(&mut decoder, &data, &info.path, width, height, bits)?
     } else if compression_of(&mut decoder) == WEBP_COMPRESSION {
@@ -1124,14 +1144,20 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
         }
         buffer
     };
-    // The separated inks are four samples that a frame holds as three channels,
-    // or five as three plus the alpha plane. This conversion is the reader's
-    // rather than the container's, so it happens once over the whole picture and
-    // its cost belongs to the read.
-    if layout.separated {
+    let color_type = if layout.separated && demand.preserve_cmyk {
+        match (layout.sample_bytes, layout.channels) {
+            (1, 5) => ColorType::Cmyka8,
+            (1, _) => ColorType::Cmyk8,
+            (2, 5) => ColorType::Cmyka16,
+            _ => ColorType::Cmyk16,
+        }
+    } else if layout.separated {
         buffer = inks_to_channels(&buffer, &layout)
             .map_err(|error| image_error("decode", &info.path, error))?;
-    }
+        layout.color_type
+    } else {
+        layout.color_type
+    };
     let read = read_started.elapsed();
 
     Ok(DecodedImage {
@@ -1140,7 +1166,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
         format: info.format,
         transform: info.transform,
         pixels: Pixels::Interleaved {
-            color_type: layout.color_type,
+            color_type,
             buffer: buffer.into(),
         },
         timings: DecodeTimings {
@@ -1353,6 +1379,56 @@ struct PlaneStrides {
 ///
 /// Returns [`ImgSeqError`] when the raster cannot be read or the table does not
 /// describe every entry.
+fn palette_indexed<R: std::io::Read + std::io::Seek>(
+    decoder: &mut tiff::decoder::Decoder<R>,
+    data: &[u8],
+    path: &Path,
+    width: u32,
+    height: u32,
+    bits: u8,
+) -> Result<Pixels> {
+    let indices = palette_indices(decoder, data, path, width, height, bits)?;
+    let indices: Vec<u8> = indices
+        .into_iter()
+        .map(|index| u8::try_from(index).expect("<= 8-bit palette index fits in u8"))
+        .collect();
+    let colour_map = decoder
+        .get_tag_u16_vec(tiff::tags::Tag::ColorMap)
+        .map_err(|error| image_error("decode", path, error))?;
+    let entries = 1usize << bits;
+    if colour_map.len() != 3 * entries {
+        return Err(image_error(
+            "decode",
+            path,
+            "the colour table is not three times the entries the palette states",
+        ));
+    }
+    let depth = palette_depth(bits);
+    let sample_bytes = if depth == 8 { 1 } else { 2 };
+    let shift = 16 - depth;
+    let format = if sample_bytes == 1 {
+        PaletteFormat::Rgb8
+    } else {
+        PaletteFormat::Rgb16
+    };
+    let mut table = Vec::with_capacity(entries * 3 * sample_bytes);
+    for index in 0..entries {
+        for channel in 0..3 {
+            let value = colour_map[channel * entries + index] >> shift;
+            if sample_bytes == 1 {
+                table.push(u8::try_from(value).expect("eight bits of a sixteen bit entry"));
+            } else {
+                table.extend_from_slice(&value.to_ne_bytes());
+            }
+        }
+    }
+    let palette = Palette::new(format, table)?;
+    Ok(Pixels::Indexed {
+        palette,
+        indices: indices.into(),
+    })
+}
+
 fn palette_buffer<R: std::io::Read + std::io::Seek>(
     decoder: &mut tiff::decoder::Decoder<R>,
     data: &[u8],
@@ -1362,6 +1438,10 @@ fn palette_buffer<R: std::io::Read + std::io::Seek>(
     bits: u8,
 ) -> Result<Vec<u8>> {
     let indices = palette_indices(decoder, data, path, width, height, bits)?;
+    let indices: Vec<u8> = indices
+        .into_iter()
+        .map(|index| u8::try_from(index).expect("<= 8-bit palette index fits in u8"))
+        .collect();
     let colour_map = decoder
         .get_tag_u16_vec(tiff::tags::Tag::ColorMap)
         .map_err(|error| image_error("decode", path, error))?;
@@ -1899,48 +1979,18 @@ fn nearest_byte(value: f64) -> u8 {
 ///
 /// Returns [`ImgSeqError`] when the buffer does not hold whole pixels.
 fn inks_to_channels(buffer: &[u8], layout: &Layout) -> Result<Vec<u8>> {
-    let inks = layout.channels;
-    let alpha = inks == 5;
-    let width = layout.sample_bytes;
-    let pixel = inks * width;
-    if !buffer.len().is_multiple_of(pixel) {
-        return Err(ImgSeqError::new(
-            "the separated samples do not hold whole pixels",
-        ));
-    }
-    let channels = if alpha { 4 } else { 3 };
-    let mut out = Vec::with_capacity(buffer.len() / pixel * channels * width);
-    for pixel in buffer.chunks_exact(pixel) {
-        // The samples are c, m, y, k and, when there is one, alpha.
-        let black = &pixel[3 * width..4 * width];
-        for channel in 0..3 {
-            let ink = &pixel[channel * width..(channel + 1) * width];
-            if width == 1 {
-                out.push(ink_to_byte(ink[0], black[0]));
-            } else {
-                let ink = u16::from_ne_bytes([ink[0], ink[1]]);
-                let black = u16::from_ne_bytes([black[0], black[1]]);
-                out.extend_from_slice(&ink_to_word(ink, black).to_ne_bytes());
-            }
+    let cmyk_type = match (layout.sample_bytes, layout.channels) {
+        (1, 5) => ColorType::Cmyka8,
+        (1, 4) => ColorType::Cmyk8,
+        (2, 5) => ColorType::Cmyka16,
+        (2, 4) => ColorType::Cmyk16,
+        _ => {
+            return Err(ImgSeqError::new(
+                "unsupported separated ink layout for CMYK conversion",
+            ));
         }
-        if alpha {
-            out.extend_from_slice(&pixel[4 * width..5 * width]);
-        }
-    }
-    Ok(out)
-}
-
-/// `(255 - ink) * (255 - k) / 255`, truncated, which is what the reader this
-/// replaces wrote.
-fn ink_to_byte(ink: u8, black: u8) -> u8 {
-    let factor = 1. - f32::from(black) / 255.;
-    ((255. - f32::from(ink)) * factor) as u8
-}
-
-/// The same at sixteen bits, where the maximum is 65535.
-fn ink_to_word(ink: u16, black: u16) -> u16 {
-    let factor = 1. - f32::from(black) / 65535.;
-    ((65535. - f32::from(ink)) * factor) as u16
+    };
+    Ok(cmyk_to_rgb_interleaved(cmyk_type, buffer)?.1)
 }
 
 #[cfg(test)]
@@ -1976,7 +2026,7 @@ mod tests {
         let info = image_info_at(&fixture(name), true, None)
             .unwrap_or_else(|error| panic!("{name}: {error}"))
             .unwrap_or_else(|| panic!("{name} is taken over"));
-        let decoded = decode(&info).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let decoded = decode(&info, Demand::ALL).unwrap_or_else(|error| panic!("{name}: {error}"));
         match decoded.pixels {
             Pixels::Interleaved { .. } => panic!("{name} hands out one interleaved buffer"),
             Pixels::Planar { planes, alpha } => {
@@ -2005,6 +2055,7 @@ mod tests {
                 (info, out)
             }
             Pixels::Stream(_) => panic!("{name} streams its rows"),
+            Pixels::Indexed { .. } => panic!("{name} hands out indexed pixels"),
         }
     }
 
@@ -2108,7 +2159,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("{name}: {error}"))
             .unwrap_or_else(|| panic!("{name} is taken over"));
         let sample_bytes = info.format.bytes_per_sample();
-        let decoded = decode(&info).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let decoded = decode(&info, Demand::ALL).unwrap_or_else(|error| panic!("{name}: {error}"));
         match decoded.pixels {
             Pixels::Interleaved { buffer, .. } => buffer.to_vec(),
             _ => {
@@ -2318,7 +2369,7 @@ mod tests {
         let info = image_info_at(&fixture(name), true, None)
             .unwrap_or_else(|error| panic!("{name}: {error}"))
             .unwrap_or_else(|| panic!("{name} is taken over"));
-        let decoded = decode(&info).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let decoded = decode(&info, Demand::ALL).unwrap_or_else(|error| panic!("{name}: {error}"));
         let Pixels::Interleaved { buffer, .. } = decoded.pixels else {
             panic!("{name} hands out one interleaved buffer");
         };
@@ -2439,7 +2490,7 @@ mod tests {
         let info = image_info_at(&fixture("tiff-planar.tiff"), true, None)
             .unwrap_or_else(|error| panic!("tiff-planar.tiff: {error}"))
             .unwrap_or_else(|| panic!("tiff-planar.tiff is taken over"));
-        let decoded = decode(&info).expect("the page is decoded");
+        let decoded = decode(&info, Demand::ALL).expect("the page is decoded");
         let Pixels::Strided {
             alpha,
             planes,

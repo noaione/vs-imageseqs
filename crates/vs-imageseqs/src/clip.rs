@@ -643,6 +643,30 @@ fn write_frame(
             buffer,
             transform,
         ),
+        (Clip::Color, Pixels::Indexed { palette, indices }) => {
+            let (color_type, buffer) = palette.expand_interleaved(indices)?;
+            write_planar(
+                &mut rows,
+                format,
+                color_type,
+                decoded.width,
+                decoded.height,
+                &buffer,
+                transform,
+            )
+        }
+        (Clip::Alpha, Pixels::Indexed { palette, indices }) => {
+            let (color_type, buffer) = palette.expand_interleaved(indices)?;
+            write_alpha(
+                &mut rows,
+                format,
+                color_type,
+                decoded.width,
+                decoded.height,
+                &buffer,
+                transform,
+            )
+        }
         // A stream fills the frames itself, so nothing reaches this arm: the
         // builder routes one before a clip is written from pixels.
         (_, Pixels::Stream(_)) => Err(ImgSeqError::new("a streaming decode fills its own frames")),
