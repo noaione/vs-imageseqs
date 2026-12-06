@@ -31,8 +31,8 @@ fetch() {
 }
 
 # Same upstream versions and archive hashes as the repository's Windows inputs.
-fetch dav1d-1.5.4 https://github.com/videolan/dav1d/archive/1.5.4.tar.gz \
-    7ee5906640495919462b2242c44a8c3cc577fdda52fc25257792f6df919429d54e4a48c315a7a11759385f044f68d3d6573fd720853f447e2d8520a13693827f
+fetch dav1d-1.5.5 https://github.com/videolan/dav1d/archive/1.5.5.tar.gz \
+    1bd117c17b6cb0a40278d87c068e76bffef80baa196662b08711b9fa4b10b8ac37fecb2ba00c77cfac9c3d1d94eb3e942663f7bf0fa3e4168723e4d08d937152
 fetch libde265-1.1.1 https://github.com/strukturag/libde265/archive/v1.1.1.tar.gz \
     fb2207f5a3ba901853f61f345c72130f000134918febbc4f3529c3d289fc79ee7457b3e61660110f698bb4ac15d62426e284034bf870bfbd1859ab3feaa52be8
 fetch "libheif-$LIBHEIF_VERSION" "$LIBHEIF_SOURCE_URL" "$LIBHEIF_SHA512"
@@ -42,7 +42,7 @@ if [[ "$native_cached" != true ]]; then
     if [[ -f "$work/dav1d-build/build.ninja" ]]; then
         meson_options+=(--reconfigure)
     fi
-    meson setup "${meson_options[@]}" "$work/dav1d-build" "$work/sources/dav1d-1.5.4" \
+    meson setup "${meson_options[@]}" "$work/dav1d-build" "$work/sources/dav1d-1.5.5" \
         --prefix "$prefix" --libdir lib --buildtype release --default-library shared \
         -Denable_tests=false -Denable_tools=false
     meson compile -C "$work/dav1d-build"

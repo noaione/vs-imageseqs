@@ -12,7 +12,7 @@ sources:
 
   * libheif 1.23.5
   * libde265 1.1.1
-  * dav1d 1.5.4
+  * dav1d 1.5.5
   * wpd 0.2.0, at the exact git revision named in `Cargo.toml`
 
 The native dependency versions and license expressions used by this build
@@ -31,7 +31,7 @@ Public License Version 2.0. See LICENSE.
 Native components
 -----------------
 
-dav1d 1.5.4
+dav1d 1.5.5
   License: BSD 2-Clause "Simplified" License
   Linkage: static on Windows; shared on Unix, bundled in Linux and macOS release artifacts
   Usage: the plugin's direct AVIF decoder and libheif's AVIF sequence backend

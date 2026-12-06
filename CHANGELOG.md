@@ -15,8 +15,8 @@
   4:4:4 keeps its own yuv planes (`YUV420P14` and its siblings). Sixteen bits
   is as far as `libheif` goes, so the two `P16` arms are held by tests alone.
 - Upgrade JPEG 2000 decoding to `hayro-jpeg2000` 0.5.0.
-- Bump `exr` to `1.74.3`, `wpd` to `6fa9de20df3eacc5259751573c220ea6a7b03e5b`
-  and `vapoursynth4-rs` to `0.6.0`, which needs Rust 1.95 or newer.
+- Bump `exr` to `1.74.3`, `wpd` to `6fa9de20df3eacc5259751573c220ea6a7b03e5b`,
+  `dav1d` to `1.5.5` and `vapoursynth4-rs` to `0.6.0`, which needs Rust 1.95 or newer.
 
 ### performance
 

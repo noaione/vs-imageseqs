@@ -18,10 +18,10 @@
     },
     {
       "name": "dav1d",
-      "version": "1.5.4"
+      "version": "1.5.5"
     }
   ],
-  "builtin-baseline": "d2a7fe3b65d9da998303829e5d2c72d38f67748f",
+  "builtin-baseline": "74f5ea45ca78988784b810ad9bbb148ea7ff76d8",
   "configuration": {
     "overlay-ports": [
       "tools/vcpkg-ports"
