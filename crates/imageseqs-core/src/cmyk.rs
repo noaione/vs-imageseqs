@@ -4,7 +4,10 @@
 //! zero, matching the TIFF CMYK conversion bit for bit on both 8-bit and 16-bit
 //! samples.
 
-use crate::layout::ColorType;
+use crate::{
+    error::{ImgSeqError, Result},
+    layout::ColorType,
+};
 
 /// Converts packed 8-bit CMYK (`src`, 4 bytes per pixel) into packed RGB (`dst`, 3 bytes per pixel).
 pub(crate) fn cmyk8_to_rgb8(src: &[u8], dst: &mut [u8]) {
@@ -87,6 +90,44 @@ pub(crate) fn convert_into(color_type: ColorType, src: &[u8], dst: &mut [u8]) {
         ColorType::Cmyka16 => cmyka16_to_rgba16(src, dst),
         _ => unreachable!("convert_into called for non-CMYK color type"),
     }
+}
+
+/// Converts packed CMYK/CMYKA pixels (`0 = paper`, `max = full ink`) into a
+/// caller-provided packed RGB/RGBA buffer using SIMD kernels.
+///
+/// Returns the resulting RGB/RGBA [`ColorType`].
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when `color_type` is not CMYK/CMYKA, `src.len()` is
+/// not a whole number of pixels, or `dst.len()` disagrees with the output size.
+pub fn convert_cmyk_into(color_type: ColorType, src: &[u8], dst: &mut [u8]) -> Result<ColorType> {
+    let (target, in_channels, out_channels, sample_bytes) = match color_type {
+        ColorType::Cmyk8 => (ColorType::Rgb8, 4usize, 3usize, 1usize),
+        ColorType::Cmyka8 => (ColorType::Rgba8, 5usize, 4usize, 1usize),
+        ColorType::Cmyk16 => (ColorType::Rgb16, 4usize, 3usize, 2usize),
+        ColorType::Cmyka16 => (ColorType::Rgba16, 5usize, 4usize, 2usize),
+        other => {
+            return Err(ImgSeqError::new(format!(
+                "convert_cmyk_into expects CMYK/CMYKA color type, got {other:?}"
+            )));
+        }
+    };
+    let in_stride = in_channels * sample_bytes;
+    if !src.len().is_multiple_of(in_stride) {
+        return Err(ImgSeqError::new(
+            "the CMYK buffer does not hold whole pixels",
+        ));
+    }
+    let expected = (src.len() / in_stride) * out_channels * sample_bytes;
+    if dst.len() != expected {
+        return Err(ImgSeqError::new(format!(
+            "destination buffer has {} bytes, expected {expected}",
+            dst.len()
+        )));
+    }
+    convert_into(color_type, src, dst);
+    Ok(target)
 }
 
 #[inline]

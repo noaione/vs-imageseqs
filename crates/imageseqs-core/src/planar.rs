@@ -710,6 +710,296 @@ pub fn place16be_forced<const C: usize>(source: &[u8], planes: &mut [&mut [u8]],
     tail16be::<C>(source, planes, done);
 }
 
+use crate::{
+    decoder::PlaneRows,
+    error::{ImgSeqError, Result},
+    layout::ColorType,
+};
+
+fn checked_packed_geometry(
+    width: u32,
+    height: u32,
+    color_type: ColorType,
+) -> Result<(usize, usize)> {
+    let w = usize::try_from(width)
+        .map_err(|_| ImgSeqError::new("image width does not fit in memory"))?;
+    let h = usize::try_from(height)
+        .map_err(|_| ImgSeqError::new("image height does not fit in memory"))?;
+    let row_bytes = w
+        .checked_mul(color_type.bytes_per_pixel())
+        .ok_or_else(|| ImgSeqError::new("image row size overflows memory"))?;
+    let total_bytes = row_bytes
+        .checked_mul(h)
+        .ok_or_else(|| ImgSeqError::new("image byte size overflows memory"))?;
+    Ok((row_bytes, total_bytes))
+}
+
+fn checked_plane_geometry(
+    width: u32,
+    height: u32,
+    color_type: ColorType,
+) -> Result<(usize, usize, usize)> {
+    let w = usize::try_from(width)
+        .map_err(|_| ImgSeqError::new("plane width does not fit in memory"))?;
+    let h = usize::try_from(height)
+        .map_err(|_| ImgSeqError::new("plane height does not fit in memory"))?;
+    let bps = color_type.bytes_per_sample();
+    let plane_row_bytes = w
+        .checked_mul(bps)
+        .ok_or_else(|| ImgSeqError::new("plane row size overflows memory"))?;
+    let plane_bytes = plane_row_bytes
+        .checked_mul(h)
+        .ok_or_else(|| ImgSeqError::new("plane byte size overflows memory"))?;
+    Ok((plane_row_bytes, plane_bytes, h))
+}
+
+fn split_packed_row_words<const B: usize>(packed_row: &[u8], planes: &mut [&mut [u8]]) {
+    let channels = planes.len();
+    let pixels = packed_row.len() / (channels * B);
+    for x in 0..pixels {
+        let base = x * channels * B;
+        let dst_off = x * B;
+        for (ch, plane_row) in planes.iter_mut().enumerate() {
+            let src_off = base + ch * B;
+            plane_row[dst_off..dst_off + B].copy_from_slice(&packed_row[src_off..src_off + B]);
+        }
+    }
+}
+
+/// Converts a tightly packed interleaved buffer into caller-provided strided planes.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when `planes` count, plane buffer sizes, or `packed.len()`
+/// disagree with `(width, height, color_type)`.
+pub fn packed_to_planar_into(
+    packed: &[u8],
+    color_type: ColorType,
+    width: u32,
+    height: u32,
+    planes: &mut [PlaneRows<'_>],
+) -> Result<()> {
+    let (packed_row_bytes, total_packed) = checked_packed_geometry(width, height, color_type)?;
+    if packed.len() != total_packed {
+        return Err(ImgSeqError::new(format!(
+            "packed buffer has {} bytes, expected {total_packed}",
+            packed.len()
+        )));
+    }
+    let channels = color_type.channels();
+    if planes.len() != channels {
+        return Err(ImgSeqError::new(format!(
+            "got {} target planes for {color_type:?} (expected {channels})",
+            planes.len()
+        )));
+    }
+    let (plane_row_bytes, _, h) = checked_plane_geometry(width, height, color_type)?;
+    for (idx, plane) in planes.iter().enumerate() {
+        if plane.row_bytes != plane_row_bytes {
+            return Err(ImgSeqError::new(format!(
+                "target plane {idx} row_bytes {} != expected {plane_row_bytes}",
+                plane.row_bytes
+            )));
+        }
+        if h > 0 {
+            let needed = (h - 1)
+                .checked_mul(plane.stride)
+                .and_then(|s| s.checked_add(plane.row_bytes))
+                .ok_or_else(|| ImgSeqError::new("target plane stride overflows memory"))?;
+            if plane.bytes.len() < needed {
+                return Err(ImgSeqError::new(format!(
+                    "target plane {idx} has {} bytes, expected at least {needed}",
+                    plane.bytes.len()
+                )));
+            }
+        }
+    }
+
+    let bps = color_type.bytes_per_sample();
+    let mut row_slices: Vec<&mut [u8]> = Vec::with_capacity(channels);
+    for y in 0..h {
+        let packed_row = &packed[y * packed_row_bytes..(y + 1) * packed_row_bytes];
+        row_slices.clear();
+        for plane in planes.iter_mut() {
+            let start = y * plane.stride;
+            // SAFETY: caller gave non-aliasing `&mut PlaneRows`, each split at disjoint `y`.
+            let ptr = plane.bytes[start..start + plane_row_bytes].as_mut_ptr();
+            let slice = unsafe { std::slice::from_raw_parts_mut(ptr, plane_row_bytes) };
+            row_slices.push(slice);
+        }
+        match (bps, channels) {
+            (1, 1) => place8::<1>(packed_row, &mut row_slices),
+            (1, 2) => place8::<2>(packed_row, &mut row_slices),
+            (1, 3) => place8::<3>(packed_row, &mut row_slices),
+            (1, 4) => place8::<4>(packed_row, &mut row_slices),
+            (1, _) => split_packed_row_words::<1>(packed_row, &mut row_slices),
+            (2, _) => split_packed_row_words::<2>(packed_row, &mut row_slices),
+            (4, _) => split_packed_row_words::<4>(packed_row, &mut row_slices),
+            _ => {
+                return Err(ImgSeqError::new(format!(
+                    "unsupported sample width {bps} for planar conversion"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Splits a tightly packed interleaved buffer into one tightly packed buffer per channel.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when `packed.len()` disagrees with `(width, height, color_type)`.
+pub fn packed_to_planar(
+    packed: &[u8],
+    color_type: ColorType,
+    width: u32,
+    height: u32,
+) -> Result<Vec<Vec<u8>>> {
+    let (plane_row_bytes, plane_bytes, _) = checked_plane_geometry(width, height, color_type)?;
+    let channels = color_type.channels();
+    let mut buffers = vec![vec![0u8; plane_bytes]; channels];
+    {
+        let mut targets: Vec<PlaneRows<'_>> = buffers
+            .iter_mut()
+            .map(|bytes| PlaneRows {
+                bytes,
+                stride: plane_row_bytes,
+                row_bytes: plane_row_bytes,
+            })
+            .collect();
+        packed_to_planar_into(packed, color_type, width, height, &mut targets)?;
+    }
+    Ok(buffers)
+}
+
+/// Packs strided planar channel buffers into one tightly packed interleaved buffer.
+///
+/// Each element of `planes` is `(plane_bytes, row_stride)`.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when `planes` count or lengths disagree with `(width, height, color_type)`.
+pub fn planar_rows_to_packed(
+    planes: &[(&[u8], usize)],
+    color_type: ColorType,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>> {
+    let channels = color_type.channels();
+    if planes.len() != channels {
+        return Err(ImgSeqError::new(format!(
+            "got {} source planes for {color_type:?} (expected {channels})",
+            planes.len()
+        )));
+    }
+    let (packed_row_bytes, total_packed) = checked_packed_geometry(width, height, color_type)?;
+    let (plane_row_bytes, _, h) = checked_plane_geometry(width, height, color_type)?;
+    for (idx, (bytes, stride)) in planes.iter().enumerate() {
+        if *stride < plane_row_bytes {
+            return Err(ImgSeqError::new(format!(
+                "source plane {idx} stride {stride} < row_bytes {plane_row_bytes}"
+            )));
+        }
+        if h > 0 {
+            let needed = (h - 1)
+                .checked_mul(*stride)
+                .and_then(|s| s.checked_add(plane_row_bytes))
+                .ok_or_else(|| ImgSeqError::new("source plane stride overflows memory"))?;
+            if bytes.len() < needed {
+                return Err(ImgSeqError::new(format!(
+                    "source plane {idx} has {} bytes, expected at least {needed}",
+                    bytes.len()
+                )));
+            }
+        }
+    }
+
+    let mut out = vec![0u8; total_packed];
+    let w = width as usize;
+    let bps = color_type.bytes_per_sample();
+
+    if channels == 1 {
+        let (src, stride) = planes[0];
+        for y in 0..h {
+            let s = &src[y * stride..y * stride + plane_row_bytes];
+            out[y * packed_row_bytes..(y + 1) * packed_row_bytes].copy_from_slice(s);
+        }
+        return Ok(out);
+    }
+
+    for y in 0..h {
+        let dst_row = &mut out[y * packed_row_bytes..(y + 1) * packed_row_bytes];
+        match (bps, channels) {
+            (1, 2) => {
+                let r0 = &planes[0].0[y * planes[0].1..];
+                let r1 = &planes[1].0[y * planes[1].1..];
+                for x in 0..w {
+                    dst_row[x * 2] = r0[x];
+                    dst_row[x * 2 + 1] = r1[x];
+                }
+            }
+            (1, 3) => {
+                let r0 = &planes[0].0[y * planes[0].1..];
+                let r1 = &planes[1].0[y * planes[1].1..];
+                let r2 = &planes[2].0[y * planes[2].1..];
+                for x in 0..w {
+                    let off = x * 3;
+                    dst_row[off] = r0[x];
+                    dst_row[off + 1] = r1[x];
+                    dst_row[off + 2] = r2[x];
+                }
+            }
+            (1, 4) => {
+                let r0 = &planes[0].0[y * planes[0].1..];
+                let r1 = &planes[1].0[y * planes[1].1..];
+                let r2 = &planes[2].0[y * planes[2].1..];
+                let r3 = &planes[3].0[y * planes[3].1..];
+                for x in 0..w {
+                    let off = x * 4;
+                    dst_row[off] = r0[x];
+                    dst_row[off + 1] = r1[x];
+                    dst_row[off + 2] = r2[x];
+                    dst_row[off + 3] = r3[x];
+                }
+            }
+            _ => {
+                for x in 0..w {
+                    let dst_base = x * channels * bps;
+                    let src_off = x * bps;
+                    for (ch, (src, stride)) in planes.iter().enumerate() {
+                        let row_start = y * *stride + src_off;
+                        let dst_off = dst_base + ch * bps;
+                        dst_row[dst_off..dst_off + bps]
+                            .copy_from_slice(&src[row_start..row_start + bps]);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Packs tightly packed planar channel buffers into one interleaved buffer.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when `planes` count or lengths disagree with `(width, height, color_type)`.
+pub fn planar_to_packed(
+    planes: &[&[u8]],
+    color_type: ColorType,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>> {
+    let (plane_row_bytes, _, _) = checked_plane_geometry(width, height, color_type)?;
+    let strided: Vec<(&[u8], usize)> = planes
+        .iter()
+        .map(|slice| (*slice, plane_row_bytes))
+        .collect();
+    planar_rows_to_packed(&strided, color_type, width, height)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,5 +1176,71 @@ mod tests {
                 "{name} filled no 8 pixel block"
             );
         }
+    }
+
+    #[test]
+    fn packed_and_planar_round_trip_across_depths() {
+        use super::{packed_to_planar, packed_to_planar_into, planar_to_packed};
+        use crate::{decoder::PlaneRows, layout::ColorType};
+
+        let rgb8 = vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        let planes = packed_to_planar(&rgb8, ColorType::Rgb8, 2, 2).expect("packed_to_planar");
+        assert_eq!(
+            planes,
+            vec![
+                vec![10, 40, 70, 100],
+                vec![20, 50, 80, 110],
+                vec![30, 60, 90, 120]
+            ]
+        );
+        let repacked =
+            planar_to_packed(&[&planes[0], &planes[1], &planes[2]], ColorType::Rgb8, 2, 2)
+                .expect("planar_to_packed");
+        assert_eq!(repacked, rgb8);
+
+        let rgba16: Vec<u8> = (0u16..16).flat_map(|v| (v * 1000).to_ne_bytes()).collect();
+        let planes16 = packed_to_planar(&rgba16, ColorType::Rgba16, 2, 2).expect("rgba16");
+        let refs16: Vec<&[u8]> = planes16.iter().map(Vec::as_slice).collect();
+        assert_eq!(
+            planar_to_packed(&refs16, ColorType::Rgba16, 2, 2).expect("repack rgba16"),
+            rgba16
+        );
+
+        let cmyk8 = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let p_cmyk = packed_to_planar(&cmyk8, ColorType::Cmyk8, 2, 1).expect("cmyk8");
+        let refs_cmyk: Vec<&[u8]> = p_cmyk.iter().map(Vec::as_slice).collect();
+        assert_eq!(
+            planar_to_packed(&refs_cmyk, ColorType::Cmyk8, 2, 1).expect("repack cmyk8"),
+            cmyk8
+        );
+
+        // Respects strided destination planes.
+        let mut r = vec![0xAAu8; 8];
+        let mut g = vec![0xBBu8; 8];
+        let mut b = vec![0xCCu8; 8];
+        {
+            let mut dst_planes = [
+                PlaneRows {
+                    bytes: &mut r,
+                    stride: 4,
+                    row_bytes: 2,
+                },
+                PlaneRows {
+                    bytes: &mut g,
+                    stride: 4,
+                    row_bytes: 2,
+                },
+                PlaneRows {
+                    bytes: &mut b,
+                    stride: 4,
+                    row_bytes: 2,
+                },
+            ];
+            packed_to_planar_into(&rgb8, ColorType::Rgb8, 2, 2, &mut dst_planes)
+                .expect("strided planar write");
+        }
+        assert_eq!(r, vec![10, 40, 0xAA, 0xAA, 70, 100, 0xAA, 0xAA]);
+        assert_eq!(g, vec![20, 50, 0xBB, 0xBB, 80, 110, 0xBB, 0xBB]);
+        assert_eq!(b, vec![30, 60, 0xCC, 0xCC, 90, 120, 0xCC, 0xCC]);
     }
 }
