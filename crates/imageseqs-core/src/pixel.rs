@@ -165,36 +165,9 @@ pub fn cmyk_to_rgb_interleaved(
         ));
     }
     let out_len = (pixels.len() / in_stride) * out_channels * sample_bytes;
-    let mut out = Vec::with_capacity(out_len);
-    for pixel in pixels.chunks_exact(in_stride) {
-        let black = &pixel[3 * sample_bytes..4 * sample_bytes];
-        for channel in 0..3 {
-            let ink = &pixel[channel * sample_bytes..(channel + 1) * sample_bytes];
-            if sample_bytes == 1 {
-                out.push(ink_to_byte(ink[0], black[0]));
-            } else {
-                let ink = u16::from_ne_bytes([ink[0], ink[1]]);
-                let black = u16::from_ne_bytes([black[0], black[1]]);
-                out.extend_from_slice(&ink_to_word(ink, black).to_ne_bytes());
-            }
-        }
-        if alpha {
-            out.extend_from_slice(&pixel[4 * sample_bytes..5 * sample_bytes]);
-        }
-    }
+    let mut out = vec![0u8; out_len];
+    crate::cmyk::convert_into(color_type, pixels, &mut out);
     Ok((target, out))
-}
-
-#[inline]
-fn ink_to_byte(ink: u8, black: u8) -> u8 {
-    let factor = 1. - f32::from(black) / 255.;
-    ((255. - f32::from(ink)) * factor) as u8
-}
-
-#[inline]
-fn ink_to_word(ink: u16, black: u16) -> u16 {
-    let factor = 1. - f32::from(black) / 65535.;
-    ((65535. - f32::from(ink)) * factor) as u16
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

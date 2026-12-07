@@ -1,4 +1,5 @@
 pub mod animation;
+pub(crate) mod cmyk;
 pub mod color;
 pub mod decoder;
 pub mod error;
