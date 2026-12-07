@@ -143,8 +143,10 @@ jobs:
           env -u LD_LIBRARY_PATH python tests/check-autoload.py
           installed_plugin=$(python -c 'import vapoursynth as vs; print(vs.get_plugin_dir() + "/imageseqs/libvs_imageseqs.so")')
           for plugin in "$installed_plugin" "$PWD/native/imageseqs/libvs_imageseqs.so"; do
+            echo "Checking library load: $plugin"
             env -u LD_LIBRARY_PATH python -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "$plugin"
-            env -u LD_LIBRARY_PATH IMGSEQS_PLUGIN="$plugin" python tests/readalpha.vpy
+            echo "Validating frames: $plugin"
+            env -u LD_LIBRARY_PATH IMGSEQS_PLUGIN="$plugin" python -u tests/readalpha.vpy
           done
 
   linux-musl-wheel:
@@ -266,8 +268,10 @@ jobs:
           env -u LD_LIBRARY_PATH python tests/check-autoload.py
           installed_plugin=$(python -c 'import vapoursynth as vs; print(vs.get_plugin_dir() + "/imageseqs/libvs_imageseqs.so")')
           for plugin in "$installed_plugin" "$PWD/native/imageseqs/libvs_imageseqs.so"; do
+            echo "Checking library load: $plugin"
             env -u LD_LIBRARY_PATH python -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "$plugin"
-            env -u LD_LIBRARY_PATH IMGSEQS_PLUGIN="$plugin" python tests/readalpha.vpy
+            echo "Validating frames: $plugin"
+            env -u LD_LIBRARY_PATH IMGSEQS_PLUGIN="$plugin" python -u tests/readalpha.vpy
           done
 
   wheels:

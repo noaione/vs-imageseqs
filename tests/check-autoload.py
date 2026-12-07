@@ -45,3 +45,16 @@ for index in range(colour.num_frames):
     assert (alpha_frame.width, alpha_frame.height) == (16, 12)
 assert len({hashes[index] for index in (0, 2, 6, 9)}) == 4
 print("installed plugin AVIF sequence color and alpha decode passed")
+
+# AV2 must also work on VapourSynth's threads, including musl's small stacks.
+fixtures = Path(__file__).parent / "fixtures"
+source = vs.core.imgseqs.ReadAlpha(files=[str((fixtures / "av2-rgba-source.png").resolve())], prefetch=0)
+av2 = vs.core.imgseqs.ReadAlpha(files=[str((fixtures / "av2-rgba8-lossless.avif").resolve())], prefetch=0)
+for output in ("clip", "alpha"):
+    expected = source[output].get_frame(0)
+    actual = av2[output].get_frame(0)
+    assert actual.format.id == expected.format.id
+    assert (actual.width, actual.height) == (expected.width, expected.height)
+    for plane in range(actual.format.num_planes):
+        assert actual[plane].tobytes() == expected[plane].tobytes()
+print("installed plugin AV2 color and alpha decode passed")

@@ -25,6 +25,11 @@
 - Bump `exr` to `1.74.3`, `wpd` to `6fa9de20df3eacc5259751573c220ea6a7b03e5b`,
   `dav1d` to `1.5.5` and `vapoursynth4-rs` to `0.6.0`, which needs Rust 1.95 or newer.
 
+### fixed
+
+- AV2 decoding on musl uses a larger thread stack to avoid a stack overflow
+  when VapourSynth calls the decoder from a small-stack thread.
+
 ### performance
 
 - A JPEG XL page is decoded on more than one thread, and creating a clip over

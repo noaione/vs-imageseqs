@@ -222,6 +222,32 @@ fn copy_plane(
 }
 
 pub(super) fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
+    #[cfg(target_env = "musl")]
+    {
+        decode_with_stack(info, demand)
+    }
+    #[cfg(not(target_env = "musl"))]
+    {
+        decode_inner(info, demand)
+    }
+}
+
+#[cfg(any(target_env = "musl", test))]
+fn decode_with_stack(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
+    // tealdust needs more than musl's 128 KiB default pthread stack.
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("imgseqs-av2".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn_scoped(scope, || decode_inner(info, demand))
+            .map_err(|error| image_error("start AV2 decoder for", info.label_path(), error))?;
+        worker
+            .join()
+            .map_err(|_| image_error("decode", info.label_path(), "AV2 decoder worker panicked"))?
+    })
+}
+
+fn decode_inner(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     let started = Instant::now();
     let bytes = info.source.read_all()?;
     let label = info.label_path();
@@ -338,6 +364,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn decoding_succeeds_from_a_small_caller_stack() {
+        let info =
+            crate::decoder::probe(&crate::fixture("av2-rgba8-lossless.avif"), true, false).unwrap();
+        let expected = decode_inner(&info, Demand::ALL).unwrap();
+        let actual = std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || decode_with_stack(&info, Demand::ALL))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        let Pixels::Planar {
+            planes: expected_planes,
+            alpha: expected_alpha,
+        } = expected.pixels
+        else {
+            panic!("expected planar pixels");
+        };
+        let Pixels::Planar { planes, alpha } = actual.pixels else {
+            panic!("expected planar pixels");
+        };
+        assert_eq!(planes, expected_planes);
+        assert_eq!(alpha, expected_alpha);
     }
 
     #[test]
