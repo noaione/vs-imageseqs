@@ -5,4 +5,4 @@ pub mod jxl;
 pub mod sequence;
 pub mod webp;
 
-pub use imageseqs_core::animation::*;
+pub use gambaran_dasar::animation::*;

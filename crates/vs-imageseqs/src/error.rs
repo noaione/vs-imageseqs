@@ -2,7 +2,7 @@ use std::ffi::{CStr, CString};
 
 use thiserror::Error;
 
-pub use imageseqs_core::error::{ImgSeqError, Result};
+pub use gambaran_dasar::error::{ImgSeqError, Result};
 
 /// Error type passed back to VapourSynth.
 #[derive(Debug, Error)]

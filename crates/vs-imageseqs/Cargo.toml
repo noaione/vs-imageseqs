@@ -14,8 +14,8 @@ rust-version.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
-imageseqs-core.workspace = true
-imageseqs.workspace = true
+gambaran-dasar = { path = "../gambaran-dasar", version = "0.4.2" }
+gambaran-kerangka = { path = "../gambaran-kerangka", version = "0.4.2" }
 png.workspace = true
 thiserror.workspace = true
 vapoursynth4-rs = { version = "0.6.0", default-features = false, features = [

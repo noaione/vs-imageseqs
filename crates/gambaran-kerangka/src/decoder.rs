@@ -4,7 +4,7 @@ use std::{
 };
 
 #[allow(unused_imports)]
-pub use imageseqs_core::decoder::*;
+pub use gambaran_dasar::decoder::*;
 
 use crate::{
     animation::{Rate, Segment, SegmentTable},
@@ -1682,7 +1682,7 @@ mod tests {
         let default_info = super::probe_bytes_with(
             png_bytes.as_slice(),
             None,
-            imageseqs_core::decoder::ProbeOptions::default(),
+            gambaran_dasar::decoder::ProbeOptions::default(),
         )
         .expect("default probe");
         assert!(default_info.has_exif);
@@ -1693,7 +1693,7 @@ mod tests {
         let exported_info = super::probe_bytes_with(
             png_bytes.as_slice(),
             None,
-            imageseqs_core::decoder::ProbeOptions {
+            gambaran_dasar::decoder::ProbeOptions {
                 apply_rotation: true,
                 export_icc_profile: false,
                 export_exif: true,

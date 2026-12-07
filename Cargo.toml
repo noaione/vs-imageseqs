@@ -1,10 +1,6 @@
 [workspace]
 resolver = "3"
-members = [
-    "crates/imageseqs-core",
-    "crates/imageseqs",
-    "crates/vs-imageseqs",
-]
+members = ["crates/*"]
 
 [workspace.package]
 version = "0.4.2"
@@ -15,8 +11,6 @@ repository = "https://github.com/noaione/vs-imageseqs"
 rust-version = "1.95.0"
 
 [workspace.dependencies]
-imageseqs-core = { path = "crates/imageseqs-core", version = "0.4.2" }
-imageseqs = { path = "crates/imageseqs", version = "0.4.2" }
 thiserror = "2.0.21"
 # `zlib-rs` is the deflate backend, not just a writer concern: this one crate
 # inflates every png the reader decodes and deflates every png `PNGWrite`
@@ -36,7 +30,7 @@ tiff = { version = "0.11.3", default-features = false, features = [
     "lzw",
 ] }
 # openexr is read here, whose adapter decodes into an f32 image of its own and
-# then copies its bytes to the generic buffer; see `crates/imageseqs/src/formats/exr.rs`
+# then copies its bytes to the generic buffer; see the EXR reader
 exr = "1.74.3"
 libheif-rs = { version = "3.0.0", default-features = false, features = [
     "v1_23", # expose the 1.23 API; CI pins the native library to 1.23.5
@@ -51,27 +45,27 @@ tealdust = "=0.1.8"
 # platform, and it was the one dependency whose build failed without a
 # diagnostic often enough to be a maintenance problem. `image` is left off, so
 # this is a decoder rather than the whole image crate and its colour
-# management; see `crates/imageseqs/src/formats/jp2.rs`.
+# management; see the JPEG 2000 reader.
 hayro-jpeg2000 = { version = "0.5.0", default-features = false, features = [
     "std",
     "simd",
 ] }
 # a jpeg is decoder, whose reader parses the file's headers four times
 # for one probe and one decode, and whose EXIF and ICC accessors each rebuild
-# it; see `crates/imageseqs/src/formats/jpeg.rs`. `zune-core` is the colorspace and options
+# it; see the JPEG reader. `zune-core` is the colorspace and options
 # type the two crates share, and it is named directly so that a decoder is
 # built by this module's own options rather than a default.
 zune-core = { version = "0.5.4", default-features = false, features = ["std"] }
 zune-jpeg = { version = "0.5.15", default-features = false, features = ["std", "neon", "x86"] }
 # animated gif is composed here, whose compositor is the one this replaces and whose
-# frame iterator decodes every picture to find the timeline; see `crates/imageseqs/src/animation/gif.rs`
+# frame iterator decodes every picture to find the timeline; see the GIF animation reader
 gif = { version = "0.14.2", default-features = false, features = ["std"] }
 # quite ok image is read here, whose qoi adapter parses the header a second
-# time for every accessor; see `crates/imageseqs/src/formats/qoi.rs`
+# time for every accessor; see the QOI reader
 qoi = { version = "0.4.1", default-features = false, features = ["std"] }
 # every webp is decoded by wpd, whose assembly is a default feature and whose
 # revision is pinned here because the crate is not published on crates.io. see
-# `crates/imageseqs/src/formats/webp.rs`, `crates/imageseqs/src/animation/webp.rs` and
+# the WebP reader, the WebP animation reader and
 # `docs/improvements/35-wpd-webp-decoder.md`.
 wpd = { git = "https://github.com/halidecx/wpd", rev = "6fa9de20df3eacc5259751573c220ea6a7b03e5b" }
 

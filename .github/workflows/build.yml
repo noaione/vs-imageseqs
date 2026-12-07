@@ -510,7 +510,7 @@ jobs:
           echo "checking $sdist"
           for file in \
             crates/vs-imageseqs/build.rs crates/vs-imageseqs/Cargo.toml \
-            crates/imageseqs/Cargo.toml crates/imageseqs-core/Cargo.toml \
+            crates/gambaran-kerangka/Cargo.toml crates/gambaran-dasar/Cargo.toml \
             Cargo.toml Cargo.lock vcpkg.json hatch_build.py \
             pyproject.toml CHANGELOG.md tools/build-macos-native.sh \
             tools/build-libheif.sh tools/libheif-pin.sh \

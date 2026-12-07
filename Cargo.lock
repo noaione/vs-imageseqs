@@ -292,6 +292,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "795cbfc56d419a7ce47ccbb7504dd9a5b7c484c083c356e797de08bd988d9629"
 
 [[package]]
+name = "gambaran-dasar"
+version = "0.4.2"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "gambaran-kerangka"
+version = "0.4.2"
+dependencies = [
+ "dav1d",
+ "exr",
+ "gambaran-dasar",
+ "gif",
+ "hayro-jpeg2000",
+ "jxl",
+ "libheif-rs",
+ "png",
+ "qoi",
+ "tealdust",
+ "tiff",
+ "wpd",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -348,33 +375,6 @@ name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
-
-[[package]]
-name = "imageseqs"
-version = "0.4.2"
-dependencies = [
- "dav1d",
- "exr",
- "gif",
- "hayro-jpeg2000",
- "imageseqs-core",
- "jxl",
- "libheif-rs",
- "png",
- "qoi",
- "tealdust",
- "tiff",
- "wpd",
- "zune-core",
- "zune-jpeg",
-]
-
-[[package]]
-name = "imageseqs-core"
-version = "0.4.2"
-dependencies = [
- "thiserror",
-]
 
 [[package]]
 name = "indexmap"
@@ -908,8 +908,8 @@ checksum = "03c2856837ef78f57382f06b2b8563a2f512f7185d732608fd9176cb3b8edf0e"
 name = "vs-imageseqs"
 version = "0.4.2"
 dependencies = [
- "imageseqs",
- "imageseqs-core",
+ "gambaran-dasar",
+ "gambaran-kerangka",
  "png",
  "thiserror",
  "vapoursynth4-rs",

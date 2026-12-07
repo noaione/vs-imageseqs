@@ -6,10 +6,10 @@ mod source;
 mod vs_color;
 mod writer;
 
-pub(crate) use imageseqs::decoder;
 #[cfg(test)]
-pub(crate) use imageseqs_core::layout;
-pub(crate) use imageseqs_core::{animation, color, pixel};
+pub(crate) use gambaran_dasar::layout;
+pub(crate) use gambaran_dasar::{animation, color, pixel};
+pub(crate) use gambaran_kerangka::decoder;
 
 use source::{Read, ReadAlpha};
 use writer::PNGWrite;

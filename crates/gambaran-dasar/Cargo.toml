@@ -1,16 +1,16 @@
 [package]
-name = "imageseqs-core"
+name = "gambaran-dasar"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Core layout, pixel format, color metadata, and timeline types for imageseqs"
+description = "Core layout, pixel format, color metadata, and timeline types for gambaran-kerangka"
 
 [features]
 # Enables thread-local open and head-read counters on `Input` and `identify`
-# for integration tests in `imageseqs`.
+# for integration tests in `gambaran-kerangka`.
 test-counters = []
 
 [dependencies]

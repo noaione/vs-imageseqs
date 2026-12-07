@@ -3,9 +3,9 @@ pub mod decoder;
 pub mod formats;
 
 pub use decoder::{decode, probe, probe_segment, probe_segments};
-pub use imageseqs_core as core;
+pub use gambaran_dasar as core;
 
-pub(crate) use imageseqs_core::{color, error, exif, layout, pixel};
+pub(crate) use gambaran_dasar::{color, error, exif, layout, pixel};
 
 #[cfg(test)]
 pub(crate) fn fixture(name: &str) -> std::path::PathBuf {
