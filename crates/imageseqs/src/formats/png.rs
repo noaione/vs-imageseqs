@@ -30,7 +30,7 @@ use crate::{
         Source as ImageSource, image_error,
     },
     error::{ImgSeqError, Result},
-    exif::orientation_of,
+    exif::{dpi_of, orientation_of},
     formats::identify::{self, Format},
     layout::{Orientation, SourceColorType},
     pixel::{Palette, PaletteFormat, PixelFormat, Transform},
@@ -157,7 +157,7 @@ pub fn image_info(
     // out of it before the `cICP` walk below wants the same handle again. A png
     // probe spent three opens -- one for the input, one for this reader and one
     // for the walk -- and it now spends the one the router already made.
-    let (width, height, color_type, has_icc_profile, icc_profile, orientation) = {
+    let (width, height, color_type, has_icc_profile, icc_profile, dpi, exif, orientation) = {
         let mut decoder = png::Decoder::new(&mut *file);
         // The one transformation `image`'s own png decoder sets, so the layout this
         // probe reports is the layout that decoder produces. It is what widens a
@@ -168,6 +168,24 @@ pub fn image_info(
             .read_info()
             .map_err(|error| image_error("create decoder for", label, error))?;
         let header = reader.info();
+        let exif: Option<std::sync::Arc<[u8]>> = header
+            .exif_metadata
+            .as_deref()
+            .map(std::sync::Arc::<[u8]>::from);
+        let dpi = header
+            .pixel_dims
+            .and_then(|dims| {
+                if dims.unit == png::Unit::Meter && dims.xppu > 0 && dims.yppu > 0 {
+                    Some((f64::from(dims.xppu) * 0.0254, f64::from(dims.yppu) * 0.0254))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| exif.as_deref().and_then(dpi_of));
+        let orientation = exif
+            .as_deref()
+            .and_then(orientation_of)
+            .unwrap_or(Orientation::NoTransforms);
         (
             header.width,
             header.height,
@@ -177,11 +195,9 @@ pub fn image_info(
                 .icc_profile
                 .as_ref()
                 .map(|profile| std::sync::Arc::from(profile.as_ref())),
-            header
-                .exif_metadata
-                .as_deref()
-                .and_then(orientation_of)
-                .unwrap_or(Orientation::NoTransforms),
+            dpi,
+            exif,
+            orientation,
         )
     };
 
@@ -198,6 +214,9 @@ pub fn image_info(
         original_color_type: SourceColorType::from(color_type),
         has_icc_profile,
         icc_profile,
+        dpi,
+        has_exif: exif.is_some(),
+        exif,
         cicp: cicp_of(file),
         // A png states no chroma sample position: it is grey or r,g,b.
         chroma_location: None,

@@ -108,14 +108,31 @@ pub fn probe_segments(
     apply_rotation: bool,
     export_icc_profile: bool,
 ) -> Result<SegmentTable> {
-    let mut segments = Vec::with_capacity(files.len());
-    for path in files {
-        segments.push(probe_segment(
-            path,
-            fps,
+    probe_segments_with(
+        files,
+        fps,
+        ProbeOptions {
             apply_rotation,
             export_icc_profile,
-        )?);
+            export_exif: false,
+        },
+    )
+}
+
+/// Describes what every listed path contributes to the output timeline with explicit [`ProbeOptions`].
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when a file cannot be probed or its timeline cannot
+/// be represented.
+pub fn probe_segments_with(
+    files: &[PathBuf],
+    fps: Rate,
+    options: ProbeOptions,
+) -> Result<SegmentTable> {
+    let mut segments = Vec::with_capacity(files.len());
+    for path in files {
+        segments.push(probe_segment_with(path, fps, options)?);
     }
     SegmentTable::new(segments)
 }
@@ -135,14 +152,31 @@ pub fn probe_sources(
     apply_rotation: bool,
     export_icc_profile: bool,
 ) -> Result<SegmentTable> {
-    let mut segments = Vec::with_capacity(sources.len());
-    for source in sources {
-        segments.push(probe_segment_source(
-            source.clone(),
-            fps,
+    probe_sources_with(
+        sources,
+        fps,
+        ProbeOptions {
             apply_rotation,
             export_icc_profile,
-        )?);
+            export_exif: false,
+        },
+    )
+}
+
+/// Describes what every listed source contributes to the output timeline with explicit [`ProbeOptions`].
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when a source cannot be probed or its timeline
+/// cannot be represented.
+pub fn probe_sources_with(
+    sources: &[Source],
+    fps: Rate,
+    options: ProbeOptions,
+) -> Result<SegmentTable> {
+    let mut segments = Vec::with_capacity(sources.len());
+    for source in sources {
+        segments.push(probe_segment_source_with(source.clone(), fps, options)?);
     }
     SegmentTable::new(segments)
 }
@@ -159,12 +193,25 @@ pub fn probe_segment(
     apply_rotation: bool,
     export_icc_profile: bool,
 ) -> Result<Segment> {
-    probe_segment_source(
-        Source::from_path(path),
+    probe_segment_with(
+        path,
         fps,
-        apply_rotation,
-        export_icc_profile,
+        ProbeOptions {
+            apply_rotation,
+            export_icc_profile,
+            export_exif: false,
+        },
     )
+}
+
+/// Describes what one listed path contributes with explicit [`ProbeOptions`].
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when the file cannot be probed or its timeline
+/// cannot be represented.
+pub fn probe_segment_with(path: &Path, fps: Rate, options: ProbeOptions) -> Result<Segment> {
+    probe_segment_source_with(Source::from_path(path), fps, options)
 }
 
 /// Describes what one in-memory image or animation buffer contributes.
@@ -184,11 +231,35 @@ pub fn probe_segment_bytes(
     apply_rotation: bool,
     export_icc_profile: bool,
 ) -> Result<Segment> {
+    probe_segment_bytes_with(
+        data,
+        name,
+        fps,
+        ProbeOptions {
+            apply_rotation,
+            export_icc_profile,
+            export_exif: false,
+        },
+    )
+}
+
+/// Describes what one in-memory image or animation buffer contributes with explicit [`ProbeOptions`].
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when the bytes cannot be probed or their timeline
+/// cannot be represented.
+pub fn probe_segment_bytes_with(
+    data: impl Into<Arc<[u8]>>,
+    name: Option<&Path>,
+    fps: Rate,
+    options: ProbeOptions,
+) -> Result<Segment> {
     let source = match name {
         Some(name) => Source::from_bytes_named(name, data),
         None => Source::from_bytes(data),
     };
-    probe_segment_source(source, fps, apply_rotation, export_icc_profile)
+    probe_segment_source_with(source, fps, options)
 }
 
 /// Describes what one listed [`Source`] contributes.
@@ -203,9 +274,31 @@ pub fn probe_segment_source(
     apply_rotation: bool,
     export_icc_profile: bool,
 ) -> Result<Segment> {
+    probe_segment_source_with(
+        source,
+        fps,
+        ProbeOptions {
+            apply_rotation,
+            export_icc_profile,
+            export_exif: false,
+        },
+    )
+}
+
+/// Describes what one listed [`Source`] contributes with explicit [`ProbeOptions`].
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when the source cannot be probed or its timeline
+/// cannot be represented.
+pub fn probe_segment_source_with(
+    source: Source,
+    fps: Rate,
+    options: ProbeOptions,
+) -> Result<Segment> {
     let mut input = Input::open_source(source)?;
-    let Described { mut info, timeline } = describe(apply_rotation, &mut input)?;
-    keep_profile(&mut info, export_icc_profile);
+    let Described { mut info, timeline } = describe(options.apply_rotation, &mut input)?;
+    keep_metadata(&mut info, options);
     let animated = match info.route {
         Some(Format::Png) => {
             crate::animation::apng::segment_info(info.clone(), fps, input.reader()?)?
@@ -242,7 +335,23 @@ pub fn probe_segment_source(
 /// description was made through, because the container walk that follows reads it
 /// too, and a probe that threw the open away would make the adapters reopen.
 pub fn probe(path: &Path, apply_rotation: bool, export_icc_profile: bool) -> Result<ImageInfo> {
-    probe_source(Source::from_path(path), apply_rotation, export_icc_profile)
+    probe_source_with(
+        Source::from_path(path),
+        ProbeOptions {
+            apply_rotation,
+            export_icc_profile,
+            export_exif: false,
+        },
+    )
+}
+
+/// Describes one file with explicit [`ProbeOptions`].
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when the file cannot be read or its format is unsupported.
+pub fn probe_with(path: &Path, options: ProbeOptions) -> Result<ImageInfo> {
+    probe_source_with(Source::from_path(path), options)
 }
 
 /// Describes one [`Source`] without decoding its pixels.
@@ -255,9 +364,25 @@ pub fn probe_source(
     apply_rotation: bool,
     export_icc_profile: bool,
 ) -> Result<ImageInfo> {
+    probe_source_with(
+        source,
+        ProbeOptions {
+            apply_rotation,
+            export_icc_profile,
+            export_exif: false,
+        },
+    )
+}
+
+/// Describes one [`Source`] without decoding its pixels, using [`ProbeOptions`].
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when the source cannot be read or its format is unsupported.
+pub fn probe_source_with(source: Source, options: ProbeOptions) -> Result<ImageInfo> {
     let mut input = Input::open_source(source)?;
-    let mut info = describe(apply_rotation, &mut input)?.info;
-    keep_profile(&mut info, export_icc_profile);
+    let mut info = describe(options.apply_rotation, &mut input)?.info;
+    keep_metadata(&mut info, options);
     Ok(info)
 }
 
@@ -276,20 +401,44 @@ pub fn probe_bytes(
     apply_rotation: bool,
     export_icc_profile: bool,
 ) -> Result<ImageInfo> {
+    probe_bytes_with(
+        data,
+        name,
+        ProbeOptions {
+            apply_rotation,
+            export_icc_profile,
+            export_exif: false,
+        },
+    )
+}
+
+/// Describes one in-memory image buffer without decoding its pixels, using [`ProbeOptions`].
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when the buffer cannot be parsed or its format is unsupported.
+pub fn probe_bytes_with(
+    data: impl Into<Arc<[u8]>>,
+    name: Option<&Path>,
+    options: ProbeOptions,
+) -> Result<ImageInfo> {
     let source = match name {
         Some(name) => Source::from_bytes_named(name, data),
         None => Source::from_bytes(data),
     };
-    probe_source(source, apply_rotation, export_icc_profile)
+    probe_source_with(source, options)
 }
 
-/// Keeps an embedded ICC profile only for a caller that asked to export it.
+/// Keeps embedded ICC profile / EXIF bytes only when requested.
 ///
-/// Whether a file has one is a fact `ImgSeqHasICC` reports either way; what this
-/// decides is whether the bytes are retained for the life of the clip.
-fn keep_profile(info: &mut ImageInfo, export_icc_profile: bool) {
-    if !export_icc_profile {
+/// Whether a file carries them is still reported via [`ImageInfo::has_icc_profile`]
+/// and [`ImageInfo::has_exif`] regardless of whether the raw bytes are retained.
+fn keep_metadata(info: &mut ImageInfo, options: ProbeOptions) {
+    if !options.export_icc_profile {
         info.icc_profile = None;
+    }
+    if !options.export_exif {
+        info.exif = None;
     }
 }
 
@@ -1501,6 +1650,69 @@ mod tests {
                     "{name} pres {p_mem}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn probes_dpi_exif_retention_and_animation_loop_count() {
+        // Build a 1x1 PNG with pHYs (meter) and eXIf (IFD0 orientation + DPI) chunks.
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 1, 1);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().expect("png header");
+            // pHYs: 11811 px/m ~= 300 DPI.
+            let mut phys = Vec::new();
+            phys.extend_from_slice(&11811u32.to_be_bytes());
+            phys.extend_from_slice(&11811u32.to_be_bytes());
+            phys.push(1);
+            writer
+                .write_chunk(png::chunk::pHYs, &phys)
+                .expect("write pHYs");
+            // eXIf: minimal TIFF header stating Orientation = 6 (Rotate90).
+            let mut exif = vec![b'I', b'I', 0x2a, 0x00, 8, 0, 0, 0, 1, 0];
+            exif.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]);
+            writer
+                .write_chunk(png::chunk::ChunkType(*b"eXIf"), &exif)
+                .expect("write eXIf");
+            writer.write_image_data(&[10, 20, 30]).expect("png data");
+        }
+
+        let default_info = super::probe_bytes_with(
+            png_bytes.as_slice(),
+            None,
+            imageseqs_core::decoder::ProbeOptions::default(),
+        )
+        .expect("default probe");
+        assert!(default_info.has_exif);
+        assert!(default_info.exif.is_none());
+        let (dx, dy) = default_info.dpi.expect("pHYs dpi");
+        assert!((dx - 300.0).abs() < 0.05 && (dy - 300.0).abs() < 0.05);
+
+        let exported_info = super::probe_bytes_with(
+            png_bytes.as_slice(),
+            None,
+            imageseqs_core::decoder::ProbeOptions {
+                apply_rotation: true,
+                export_icc_profile: false,
+                export_exif: true,
+            },
+        )
+        .expect("export exif probe");
+        assert!(exported_info.has_exif);
+        assert!(exported_info.exif.is_some());
+
+        // Animation fixtures populate loop_count (`Some(...)` for APNG/GIF/WebP/JXL).
+        for name in [
+            "animation.png",
+            "animation.gif",
+            "animation.webp",
+            "animation.jxl",
+        ] {
+            let seg = probe_segment(&fixture(name), Rate::from_fps(24, 1), true, false)
+                .expect("animated segment");
+            assert!(seg.loop_count.is_some(), "{name} should report loop_count");
         }
     }
 }

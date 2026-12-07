@@ -353,6 +353,7 @@ pub fn segment_info(
         presentations,
         decoder: source,
         fps,
+        loop_count: Some(u32::from(animation.loop_count)),
     }))
 }
 

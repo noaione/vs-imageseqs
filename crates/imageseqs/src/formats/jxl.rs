@@ -400,6 +400,9 @@ pub fn image_info(
             original_color_type: header.color_type.into(),
             has_icc_profile: header.has_icc_profile,
             icc_profile: header.icc_profile.clone(),
+            dpi: None,
+            has_exif: false,
+            exif: None,
             cicp: header.cicp,
             // A jpeg xl codestream states no chroma sample position: its yuv planes
             // are implied by its own upsampling filters.

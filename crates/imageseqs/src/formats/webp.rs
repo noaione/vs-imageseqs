@@ -96,7 +96,7 @@ use crate::{
         image_error,
     },
     error::{ImgSeqError, Result},
-    exif::orientation_of,
+    exif::{dpi_of, orientation_of},
     formats::identify,
     pixel::{PixelFormat, Transform},
 };
@@ -388,8 +388,9 @@ pub fn image_info(
     } else {
         ColorType::Rgb8
     };
-    let orientation = header
-        .exif
+    let exif: Option<Arc<[u8]>> = header.exif.map(Arc::from);
+    let dpi = exif.as_deref().and_then(dpi_of);
+    let orientation = exif
         .as_deref()
         .and_then(orientation_of)
         .unwrap_or(Orientation::NoTransforms);
@@ -403,6 +404,9 @@ pub fn image_info(
         original_color_type: SourceColorType::from(color_type),
         has_icc_profile: header.icc_profile.is_some(),
         icc_profile: header.icc_profile.map(Arc::from),
+        dpi,
+        has_exif: exif.is_some(),
+        exif,
         // A webp states no colour code of its own: a lossy one is bt.601 yuv,
         // which the frame's format says rather than a container field.
         cicp: None,
@@ -1081,6 +1085,9 @@ mod tests {
             original_color_type: SourceColorType::Rgb8,
             has_icc_profile: false,
             icc_profile: None,
+            dpi: None,
+            has_exif: false,
+            exif: None,
             cicp: None,
             chroma_location: None,
             orientation: crate::layout::Orientation::NoTransforms,

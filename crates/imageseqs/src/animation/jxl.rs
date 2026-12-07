@@ -69,6 +69,7 @@ pub fn segment_info(
     let Scan {
         frames,
         timescale,
+        loop_count,
         header,
     } = scanned;
     if frames.len() < 2 {
@@ -110,6 +111,7 @@ pub fn segment_info(
         presentations,
         decoder: source,
         fps,
+        loop_count: Some(loop_count),
     }))
 }
 
@@ -119,6 +121,8 @@ struct Scan {
     frames: Vec<VisibleFrameInfo>,
     /// Ticks a second, as the codestream states it.
     timescale: (u32, u32),
+    /// Loop count stated by the codestream (`0` = infinite).
+    loop_count: u32,
     /// What the codestream states about the image, read while the decoder was
     /// still in its image-info state.
     ///
@@ -151,6 +155,7 @@ fn scan(bytes: &[u8], path: &Path) -> Result<Option<Scan>> {
         return Ok(None);
     };
     let timescale = (animation.tps_numerator, animation.tps_denominator);
+    let loop_count = animation.num_loops;
     // The header is read before the scan advances the decoder, because the
     // layout it reports is the one the file states rather than the one a
     // rendered frame is laid out in.
@@ -170,6 +175,7 @@ fn scan(bytes: &[u8], path: &Path) -> Result<Option<Scan>> {
     Ok(Some(Scan {
         frames: decoder.scanned_frames().to_vec(),
         timescale,
+        loop_count,
         header,
     }))
 }

@@ -87,6 +87,8 @@ pub struct SegmentInfo {
     pub decoder: Arc<AnimationSource>,
     /// The output clip's rate, which the mapping needs.
     pub fps: Rate,
+    /// Container loop count (`Some(0)` means infinite repeats, `None` unspecified).
+    pub loop_count: Option<u32>,
 }
 
 impl SegmentInfo {
@@ -96,13 +98,15 @@ impl SegmentInfo {
     ///
     /// Returns [`ImgSeqError`] when the timeline cannot be represented.
     pub fn into_segment(self) -> Result<Segment> {
-        Segment::animated(
+        let mut segment = Segment::animated(
             self.info,
             self.rate,
             self.presentations,
             self.decoder,
             self.fps,
-        )
+        )?;
+        segment.loop_count = self.loop_count;
+        Ok(segment)
     }
 }
 
@@ -135,6 +139,8 @@ pub struct Segment {
     pub presentations: Vec<Presentation>,
     /// Whether this path is an animation rather than a single picture.
     pub animated: bool,
+    /// Container loop count (`Some(0)` means infinite repeats, `None` unspecified).
+    pub loop_count: Option<u32>,
     /// The decoder that produces this segment's presentations, which is `None`
     /// for a still, whose one picture is decoded by the file's own path.
     decoder: Option<Arc<AnimationSource>>,
@@ -160,6 +166,7 @@ impl Segment {
                 duration: None,
             }],
             animated: false,
+            loop_count: None,
             decoder: None,
             samples: vec![0],
             count: 1,
@@ -302,6 +309,7 @@ impl Segment {
             rate,
             presentations,
             animated: true,
+            loop_count: None,
             decoder: Some(decoder),
             samples,
             count,
@@ -670,6 +678,9 @@ mod tests {
             original_color_type: SourceColorType::Rgba8,
             has_icc_profile: false,
             icc_profile: None,
+            dpi: None,
+            has_exif: false,
+            exif: None,
             cicp: None,
             chroma_location: None,
             orientation: Orientation::NoTransforms,

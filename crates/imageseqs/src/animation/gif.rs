@@ -66,7 +66,7 @@ struct Timing {
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read or its stream is
 /// malformed.
-fn timings(file: &mut InputReader, path: &Path) -> Result<Vec<Timing>> {
+fn timings(file: &mut InputReader, path: &Path) -> Result<(Vec<Timing>, Option<u32>)> {
     let mut options = DecodeOptions::new();
     options.set_color_output(ColorOutput::RGBA);
     // The whole point of this pass: the frame graph is walked, the LZW streams
@@ -86,7 +86,11 @@ fn timings(file: &mut InputReader, path: &Path) -> Result<Vec<Timing>> {
         };
         timings.push(Timing { delay: frame.delay });
     }
-    Ok(timings)
+    let loop_count = match decoder.repeat() {
+        ::gif::Repeat::Infinite => Some(0),
+        ::gif::Repeat::Finite(count) => Some(u32::from(count)),
+    };
+    Ok((timings, loop_count))
 }
 
 /// Describes an animated gif's timeline without holding its pictures.
@@ -103,7 +107,7 @@ pub fn segment_info(
     file: &mut InputReader,
 ) -> Result<Option<SegmentInfo>> {
     let label = info.label_path();
-    let frames = timings(file, label)?;
+    let (frames, loop_count) = timings(file, label)?;
     // A still gif is declined here, before anything is held, which is what keeps
     // a plain gif on the path it always took. One frame is one picture however
     // long it says it is displayed.
@@ -136,6 +140,7 @@ pub fn segment_info(
         presentations,
         decoder: source,
         fps,
+        loop_count,
     }))
 }
 

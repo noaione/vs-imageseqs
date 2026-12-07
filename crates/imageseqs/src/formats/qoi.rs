@@ -152,6 +152,9 @@ pub fn image_info_headed(
         // A qoi states no profile, no colour description and no orientation.
         has_icc_profile: false,
         icc_profile: None,
+        dpi: None,
+        has_exif: false,
+        exif: None,
         cicp: None,
         chroma_location: None,
         orientation: Orientation::NoTransforms,

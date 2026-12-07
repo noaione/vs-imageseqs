@@ -20,14 +20,21 @@
 
 use crate::layout::Orientation;
 
+/// Strips any leading `Exif\0\0` APP1/WebP marker to expose the raw TIFF header.
+#[must_use]
+pub fn tiff_payload(exif: &[u8]) -> &[u8] {
+    exif.strip_prefix(b"Exif\0\0").unwrap_or(exif)
+}
+
 /// The orientation an exif payload states, for a payload that states one.
 ///
 /// The payload starts at the TIFF header, which is what every container above
 /// hands over: a jpeg's `APP1` payload has its heading removed by the decoder
-/// that reads it, and a png's `eXIf` chunk never had one.
+/// that reads it, and a png's `eXIf` chunk never had one. Any leading `Exif\0\0`
+/// heading is also stripped cleanly.
 #[must_use]
 pub fn orientation_of(exif: &[u8]) -> Option<Orientation> {
-    let reader = Tiff::new(exif)?;
+    let reader = Tiff::new(tiff_payload(exif))?;
     let ifd = usize::try_from(reader.u32(4)?).ok()?;
     let count = reader.u16(ifd)?;
     for index in 0..count {
@@ -46,6 +53,57 @@ pub fn orientation_of(exif: &[u8]) -> Option<Orientation> {
         return Orientation::from_exif(u8::try_from(value).ok()?);
     }
     None
+}
+
+/// Horizontal and vertical DPI stated by IFD0 `XResolution`/`YResolution`/`ResolutionUnit`.
+#[must_use]
+pub fn dpi_of(exif: &[u8]) -> Option<(f64, f64)> {
+    let reader = Tiff::new(tiff_payload(exif))?;
+    let ifd = usize::try_from(reader.u32(4)?).ok()?;
+    let count = reader.u16(ifd)?;
+    let mut x_res = None;
+    let mut y_res = None;
+    let mut unit = None;
+    for index in 0..count {
+        let entry = ifd
+            .checked_add(2)?
+            .checked_add(usize::from(index).checked_mul(12)?)?;
+        let tag = reader.u16(entry)?;
+        let kind = reader.u16(entry.checked_add(2)?)?;
+        let elem_count = reader.u32(entry.checked_add(4)?)?;
+        match tag {
+            // XResolution / YResolution: RATIONAL (type 5), count 1, offset in bytes 8..12.
+            0x011a | 0x011b if kind == 5 && elem_count >= 1 => {
+                let offset = usize::try_from(reader.u32(entry.checked_add(8)?)?).ok()?;
+                let num = reader.u32(offset)?;
+                let den = reader.u32(offset.checked_add(4)?)?;
+                if den != 0 {
+                    let value = f64::from(num) / f64::from(den);
+                    if tag == 0x011a {
+                        x_res = Some(value);
+                    } else {
+                        y_res = Some(value);
+                    }
+                }
+            }
+            // ResolutionUnit: SHORT (type 3), count 1, inline at bytes 8..10.
+            0x0128 if kind == 3 && elem_count >= 1 => {
+                unit = reader.u16(entry.checked_add(8)?);
+            }
+            _ => {}
+        }
+    }
+    let (x, y) = (x_res?, y_res?);
+    if !(x > 0.0 && y > 0.0 && x.is_finite() && y.is_finite()) {
+        return None;
+    }
+    let factor = match unit.unwrap_or(2) {
+        // 2 = inches (DPI), 3 = centimetres (convert dots/cm -> DPI).
+        2 => 1.0,
+        3 => 2.54,
+        _ => return None,
+    };
+    Some((x * factor, y * factor))
 }
 
 /// A TIFF header, read with the endianness it states.
@@ -104,7 +162,7 @@ impl<'a> Tiff<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Tiff, orientation_of};
+    use super::{Tiff, dpi_of, orientation_of};
     use crate::layout::Orientation;
 
     /// A tiff header and one IFD entry stating `value`, in `order`.
@@ -188,5 +246,45 @@ mod tests {
         assert!(Tiff::new(b"II").is_none());
         assert!(Tiff::new(b"II\x2b\x00\x08\x00\x00\x00").is_none());
         assert!(Tiff::new(b"II\x2a\x00\x08\x00\x00\x00").is_some());
+    }
+
+    #[test]
+    fn reads_exif_dpi_in_inches_and_centimetres() {
+        // Little-endian IFD0: 3 entries (XResolution=300/1, YResolution=150/1, ResolutionUnit=2)
+        // Header (8) + Count (2) + 3*12 (36) + NextIFD (4) = 50 -> rationals at 50 and 58.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"Exif\0\0II");
+        bytes.extend_from_slice(&0x002au16.to_le_bytes());
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&3u16.to_le_bytes());
+        // 0x011a XResolution
+        bytes.extend_from_slice(&0x011au16.to_le_bytes());
+        bytes.extend_from_slice(&5u16.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&50u32.to_le_bytes());
+        // 0x011b YResolution
+        bytes.extend_from_slice(&0x011bu16.to_le_bytes());
+        bytes.extend_from_slice(&5u16.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&58u32.to_le_bytes());
+        // 0x0128 ResolutionUnit = 2 (inch)
+        bytes.extend_from_slice(&0x0128u16.to_le_bytes());
+        bytes.extend_from_slice(&3u16.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        // Rationals
+        bytes.extend_from_slice(&300u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&150u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        assert_eq!(dpi_of(&bytes), Some((300.0, 150.0)));
+
+        // Change ResolutionUnit to 3 (cm): value offset at 6 + 8 + 2 + 2*12 + 8 = 48.
+        bytes[48..50].copy_from_slice(&3u16.to_le_bytes());
+        let (dx, dy) = dpi_of(&bytes).expect("cm unit");
+        assert!((dx - 300.0 * 2.54).abs() < 1e-9);
+        assert!((dy - 150.0 * 2.54).abs() < 1e-9);
     }
 }

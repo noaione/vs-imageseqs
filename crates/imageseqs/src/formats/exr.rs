@@ -269,6 +269,9 @@ pub fn image_info(
         original_color_type: header.source(),
         has_icc_profile: false,
         icc_profile: None,
+        dpi: None,
+        has_exif: false,
+        exif: None,
         cicp: None,
         chroma_location: None,
         // An openexr states no orientation: a layer is placed inside a canvas

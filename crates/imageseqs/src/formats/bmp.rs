@@ -220,6 +220,9 @@ pub struct Header {
     pub top_down: bool,
     bit_count: u16,
     image_type: ImageType,
+    /// Pixels per meter in the BITMAPINFOHEADER, zero if omitted or core header.
+    x_ppm: i32,
+    y_ppm: i32,
     /// Where the pixels start.
     pub data_offset: usize,
     /// Blue, green, red entries, when the file has a palette.
@@ -348,6 +351,14 @@ pub fn header(data: &[u8], start: usize, file_header: bool) -> Result<Header> {
     if planes != 1 {
         return Err(ImgSeqError::new("the header states more than one plane"));
     }
+    let (x_ppm, y_ppm) = if core {
+        (0, 0)
+    } else {
+        (
+            i32_at(data, offset + 24).ok_or_else(truncated)?,
+            i32_at(data, offset + 28).ok_or_else(truncated)?,
+        )
+    };
     let bit_count = u16_at(data, offset + bits_at).ok_or_else(truncated)?;
     // The older header has no compression field, and the format defines only
     // the uncompressed form for it.
@@ -517,6 +528,8 @@ pub fn header(data: &[u8], start: usize, file_header: bool) -> Result<Header> {
             top_down,
             bit_count,
             image_type,
+            x_ppm,
+            y_ppm,
             data_offset: at,
             palette,
             red,
@@ -532,6 +545,8 @@ pub fn header(data: &[u8], start: usize, file_header: bool) -> Result<Header> {
             top_down,
             bit_count,
             image_type,
+            x_ppm,
+            y_ppm,
             data_offset: palette_start,
             palette,
             red,
@@ -1203,6 +1218,12 @@ pub fn image_info_headed(
     if !file_header && !raster_fits(&header, length) {
         return Ok(None);
     }
+    let dpi = (header.x_ppm > 0 && header.y_ppm > 0).then(|| {
+        (
+            f64::from(header.x_ppm) * 0.0254,
+            f64::from(header.y_ppm) * 0.0254,
+        )
+    });
     Ok(Some(ImageInfo {
         route: None,
         subimage: None,
@@ -1218,6 +1239,9 @@ pub fn image_info_headed(
         // A bitmap states no profile, no colour description and no orientation.
         has_icc_profile: false,
         icc_profile: None,
+        dpi,
+        has_exif: false,
+        exif: None,
         cicp: None,
         chroma_location: None,
         orientation: Orientation::NoTransforms,

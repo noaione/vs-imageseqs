@@ -69,6 +69,9 @@ pub fn image_info(
         original_color_type: SourceColorType::Rgba8,
         has_icc_profile: profile.is_some(),
         icc_profile: profile,
+        dpi: None,
+        has_exif: false,
+        exif: None,
         cicp: None,
         chroma_location: None,
         // A gif states no orientation and `image`'s reader has no accessor for

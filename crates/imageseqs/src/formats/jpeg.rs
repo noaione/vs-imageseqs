@@ -45,7 +45,7 @@ use crate::{
     color::Cicp,
     decoder::{DecodeTimings, DecodedImage, Demand, ImageInfo, Pixels, image_error},
     error::{ImgSeqError, Result},
-    exif::orientation_of,
+    exif::{dpi_of, orientation_of},
     layout::{ColorType, Orientation, SourceColorType},
     pixel::{PixelFormat, Transform},
 };
@@ -76,6 +76,8 @@ struct Header {
     /// because the buffer and the layout have to agree on the channel count.
     out_colorspace: ColorSpace,
     icc_profile: Option<Vec<u8>>,
+    dpi: Option<(f64, f64)>,
+    exif: Option<Vec<u8>>,
     orientation: Orientation,
     has_icc_profile: bool,
 }
@@ -197,10 +199,25 @@ fn header<T: ZByteReaderTrait>(decoder: &JpegDecoder<T>, path: &Path) -> Result<
     let source = decoder.input_colorspace().unwrap_or(ColorSpace::RGB);
     let (format, color_type, label, out_colorspace) = output_format(source);
     let icc_profile = decoder.icc_profile();
-    let orientation = decoder
-        .exif()
-        .and_then(|exif| orientation_of(exif))
+    let exif = decoder.exif().cloned();
+    let orientation = exif
+        .as_deref()
+        .and_then(orientation_of)
         .unwrap_or(Orientation::NoTransforms);
+    let jfif_dpi = decoder.info().and_then(|info| {
+        if info.x_density == 0 || info.y_density == 0 {
+            return None;
+        }
+        match info.pixel_density {
+            1 => Some((f64::from(info.x_density), f64::from(info.y_density))),
+            2 => Some((
+                f64::from(info.x_density) * 2.54,
+                f64::from(info.y_density) * 2.54,
+            )),
+            _ => None,
+        }
+    });
+    let dpi = exif.as_deref().and_then(dpi_of).or(jfif_dpi);
 
     Ok(Header {
         width,
@@ -212,6 +229,8 @@ fn header<T: ZByteReaderTrait>(decoder: &JpegDecoder<T>, path: &Path) -> Result<
         out_colorspace,
         has_icc_profile: icc_profile.is_some(),
         icc_profile,
+        dpi,
+        exif,
         orientation,
     })
 }
@@ -233,6 +252,12 @@ fn info(source: &crate::decoder::Source, header: &Header, apply_rotation: bool) 
         has_icc_profile: header.has_icc_profile,
         icc_profile: header
             .icc_profile
+            .as_ref()
+            .map(|bytes| std::sync::Arc::from(bytes.as_slice())),
+        dpi: header.dpi,
+        has_exif: header.exif.is_some(),
+        exif: header
+            .exif
             .as_ref()
             .map(|bytes| std::sync::Arc::from(bytes.as_slice())),
         // A jpeg states no colour description of its own: its `APP2` payload is

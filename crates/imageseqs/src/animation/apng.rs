@@ -80,7 +80,7 @@ pub fn segment_info(
     let label = info.label_path();
     // The `png` crate's reader borrows the probe's open, so what it states is
     // copied out of it before the chunk walk below wants the same handle.
-    let (frames, canvas) = {
+    let (frames, canvas, loop_count) = {
         let reader = open_over(file, label)?;
         let Some(animation) = reader.info().animation_control() else {
             return Ok(None);
@@ -98,7 +98,11 @@ pub fn segment_info(
                 label.display()
             )));
         }
-        (animation.num_frames as usize, reader.info().size())
+        (
+            animation.num_frames as usize,
+            reader.info().size(),
+            Some(animation.num_plays),
+        )
     };
 
     let (rate, presentations) = timing(file, label, frames)?;
@@ -117,6 +121,7 @@ pub fn segment_info(
         presentations,
         decoder: source,
         fps,
+        loop_count,
     }))
 }
 

@@ -140,6 +140,9 @@ pub fn image_info_headed(
         // orientation: its header is a magic and a size and nothing else.
         has_icc_profile: false,
         icc_profile: None,
+        dpi: None,
+        has_exif: false,
+        exif: None,
         cicp: None,
         chroma_location: None,
         orientation: Orientation::NoTransforms,

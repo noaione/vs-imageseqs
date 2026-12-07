@@ -931,6 +931,8 @@ pub fn image_info(
         .filter(|bytes| !bytes.is_empty())
         .map(std::sync::Arc::from);
 
+    let dpi = tiff_dpi(&mut decoder);
+
     Ok(Some(ImageInfo {
         route: None,
         subimage: None,
@@ -941,6 +943,9 @@ pub fn image_info(
         original_color_type: layout.source,
         has_icc_profile: icc_profile.is_some(),
         icc_profile,
+        dpi,
+        has_exif: false,
+        exif: None,
         cicp: layout.cicp,
         chroma_location: None,
         orientation,
@@ -951,6 +956,41 @@ pub fn image_info(
         },
         format: format(&layout),
     }))
+}
+
+/// Reads horizontal and vertical DPI from TIFF IFD tags 282, 283, and 296.
+fn tiff_dpi<R: std::io::Read + std::io::Seek>(
+    decoder: &mut tiff::decoder::Decoder<R>,
+) -> Option<(f64, f64)> {
+    let rational = |decoder: &mut tiff::decoder::Decoder<R>, tag| -> Option<f64> {
+        match decoder.get_tag(tag).ok()? {
+            tiff::decoder::ifd::Value::Rational(num, den) if den != 0 => {
+                Some(f64::from(num) / f64::from(den))
+            }
+            tiff::decoder::ifd::Value::List(items) => match items.first()? {
+                tiff::decoder::ifd::Value::Rational(num, den) if *den != 0 => {
+                    Some(f64::from(*num) / f64::from(*den))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let x = rational(decoder, tiff::tags::Tag::XResolution)?;
+    let y = rational(decoder, tiff::tags::Tag::YResolution)?;
+    if !(x > 0.0 && y > 0.0 && x.is_finite() && y.is_finite()) {
+        return None;
+    }
+    let unit = decoder
+        .get_tag_u32(tiff::tags::Tag::ResolutionUnit)
+        .ok()
+        .unwrap_or(2);
+    let factor = match unit {
+        2 => 1.0,
+        3 => 2.54,
+        _ => return None,
+    };
+    Some((x * factor, y * factor))
 }
 
 /// The same, from an open of its own, which is what a caller that did not come

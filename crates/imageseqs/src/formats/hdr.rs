@@ -523,6 +523,9 @@ pub fn image_info_headed(
         original_color_type: header.source(),
         has_icc_profile: false,
         icc_profile: None,
+        dpi: None,
+        has_exif: false,
+        exif: None,
         cicp: None,
         chroma_location: None,
         // A radiance picture states an origin rather than an orientation, and

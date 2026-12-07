@@ -70,6 +70,7 @@ pub fn segment_info(
         presentations,
         decoder: source,
         fps,
+        loop_count: None,
     }))
 }
 

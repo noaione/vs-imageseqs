@@ -585,6 +585,9 @@ pub fn image_info_headed(
         original_color_type: header.source(),
         has_icc_profile: false,
         icc_profile: None,
+        dpi: None,
+        has_exif: false,
+        exif: None,
         cicp: None,
         chroma_location: None,
         // A targa states an origin in the image descriptor rather than an

@@ -158,6 +158,27 @@ impl From<&Path> for Source {
     }
 }
 
+/// Options controlling what metadata probing computes and retains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeOptions {
+    /// Whether orientation tags adjust [`ImageInfo::transform`].
+    pub apply_rotation: bool,
+    /// Whether embedded ICC profile bytes are retained on [`ImageInfo::icc_profile`].
+    pub export_icc_profile: bool,
+    /// Whether raw EXIF bytes are retained on [`ImageInfo::exif`].
+    pub export_exif: bool,
+}
+
+impl Default for ProbeOptions {
+    fn default() -> Self {
+        Self {
+            apply_rotation: true,
+            export_icc_profile: false,
+            export_exif: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ImageInfo {
     pub source: Source,
@@ -168,6 +189,12 @@ pub struct ImageInfo {
     pub has_icc_profile: bool,
     /// The source's embedded ICC profile, when it has one.
     pub icc_profile: Option<Arc<[u8]>>,
+    /// Horizontal and vertical resolution in dots per inch, when the container states one.
+    pub dpi: Option<(f64, f64)>,
+    /// Whether the container carries raw EXIF bytes.
+    pub has_exif: bool,
+    /// Raw EXIF bytes (typically TIFF IFD payload) when `export_exif` was requested.
+    pub exif: Option<Arc<[u8]>>,
     /// The colour description the container states about its own samples, which
     /// is `None` for a file that states none and for one whose codes name no
     /// property; see [`Cicp`].
