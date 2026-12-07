@@ -3054,6 +3054,70 @@ def test_tiff_webp() -> None:
         check(False, "tiff webp: an unknown compression is refused by name")
 
 
+def test_av2_stills() -> None:
+    """AV2 lossless RGB keeps every sample, including the alpha item."""
+    source, source_alpha = read_alpha(files=[fixture("av2-rgba-source.png")])
+    color = source.get_frame(0)
+    alpha = source_alpha.get_frame(0)
+    channels = [samples(color, n) for n in range(3)] + [samples(alpha)]
+    for depth, name, expected_format in (
+        (8, "av2-rgba8-lossless.avif", "RGB24"),
+        (10, "av2-rgba10-lossless.avif", "RGB30"),
+        (12, "av2-rgba12-lossless.avif", "RGB36"),
+    ):
+        clip, alpha_clip = read_alpha(files=[fixture(name)], prefetch=0)
+        frame, alpha_frame = clip.get_frame(0), alpha_clip.get_frame(0)
+        check(clip.format.name == expected_format, f"{name}: output is {expected_format}")
+        check(alpha_clip.format.name == f"Gray{depth}", f"{name}: alpha keeps depth")
+        for channel in range(4):
+            actual = samples(frame, channel) if channel < 3 else samples(alpha_frame)
+            shift = depth - 8
+            expected = [
+                (value << shift) | ((index * 5 + channel) & ((1 << shift) - 1))
+                for index, value in enumerate(channels[channel])
+            ]
+            check(actual == expected, f"{name}: every sample of channel {channel}")
+        check(frame.props.get("_Matrix") == vs.MATRIX_RGB, f"{name}: RGB matrix")
+    for depth in (8, 10, 12):
+        name = f"av2-grayalpha{depth}-lossless.avif"
+        clip, alpha_clip = read_alpha(files=[fixture(name)], prefetch=0)
+        check(clip.format.name == f"Gray{depth}", f"{name}: grayscale depth")
+        for channel, frame in ((0, clip.get_frame(0)), (3, alpha_clip.get_frame(0))):
+            shift = depth - 8
+            expected = [(value << shift) | ((index * 5 + channel) & ((1 << shift) - 1))
+                        for index, value in enumerate(channels[channel])]
+            check(samples(frame) == expected, f"{name}: every sample of channel {channel}")
+    rotated, rotated_alpha = read_alpha(files=[fixture("av2-rgba8-rot90.avif")], icc_profile=True)
+    rotated_frame, rotated_a = rotated.get_frame(0), rotated_alpha.get_frame(0)
+    check((rotated.width, rotated.height) == (128, 192), "AV2 rotation swaps dimensions")
+    check(rotated_frame.props.get("ImgSeqOrientation") == 6, "AV2 orientation is reported")
+    profile = (FIXTURES / "icc-srgb.icc").read_bytes()
+    check(rotated_frame.props.get("ICCProfile") == profile, "AV2 RGB carries ICC bytes")
+    check(rotated_a.props.get("ICCProfile") == profile, "AV2 alpha carries ICC bytes")
+    for channel in range(4):
+        actual = samples(rotated_frame, channel) if channel < 3 else samples(rotated_a)
+        expected = [channels[channel][(127 - x) * 192 + y] for y in range(192) for x in range(128)]
+        check(actual == expected, f"AV2 rotation: every sample of channel {channel}")
+    unrotated = core.imgseqs.Read(files=[fixture("av2-rgba8-rot90.avif")], apply_rotation=False)
+    check((unrotated.width, unrotated.height) == (192, 128), "AV2 rotation can be disabled")
+    check(samples(unrotated.get_frame(0)) == channels[0], "AV2 rotation off keeps stored samples")
+    for depth in (8, 10, 12):
+        for chroma in ("420", "422", "444"):
+            name = f"av2-yuv{chroma}p{depth}.avif"
+            clip, alpha_clip = read_alpha(files=[fixture(name)], prefetch=0)
+            frame = clip.get_frame(0)
+            check(frame.format.name == f"YUV{chroma}P{depth}", f"{name}: native YUV layout")
+            check(frame.props.get("_Matrix") == 6, f"{name}: container matrix")
+            shift = depth - 8
+            expected = [(value << shift) | ((index * 5 + 3) & ((1 << shift) - 1))
+                        for index, value in enumerate(channels[3])]
+            check(samples(alpha_clip.get_frame(0)) == expected, f"{name}: lossless alpha")
+            plain = core.imgseqs.Read(files=[fixture(name)], prefetch=0).get_frame(0)
+            check(all(samples(plain, n) == samples(frame, n) for n in range(3)), f"{name}: colour-only read agrees")
+    _, opaque = read_alpha(files=[fixture("av2-yuv444p8-opaque.avif")])
+    check(set(samples(opaque.get_frame(0))) == {255}, "AV2 without alpha is opaque")
+
+
 def main() -> None:
     for test in (
         test_rgba8,
@@ -3070,6 +3134,7 @@ def main() -> None:
         test_read_is_unchanged,
         test_monochrome_containers,
         test_jxl_depths,
+        test_av2_stills,
         test_heic_depth_arms,
         test_color_containers,
         test_yuv_containers,

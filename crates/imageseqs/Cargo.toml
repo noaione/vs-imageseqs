@@ -15,6 +15,7 @@ exr.workspace = true
 libheif-rs.workspace = true
 jxl.workspace = true
 dav1d.workspace = true
+tealdust.workspace = true
 hayro-jpeg2000.workspace = true
 png.workspace = true
 zune-core.workspace = true

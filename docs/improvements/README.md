@@ -144,6 +144,12 @@ open plus frames to 4.99 s.
 
 ## plans
 
+[53](53-av2-roundtrip.md) records an AV2-in-AVIF encode/decode experiment
+using maroontree and tealdust; supported AV2 stills now use tealdust.
+
+[52](52-hpvcd-heic-benchmark.md) records an experimental hpvcd adapter and its
+HEIC measurements; broader parity and platform validation remain before shipping.
+
 ### jxl decode threads — 2026-11-11
 
 [49 a jpeg xl page decoded on more than one thread](https://github.com/noaione/vs-imageseqs/blob/master/docs/improvements/49-jxl-decode-threads.md)

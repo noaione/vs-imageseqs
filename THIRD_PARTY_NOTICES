@@ -7,19 +7,21 @@ distribution and preserve the applicable license texts and notices.
 
 The Windows wheel uses the x64-windows-static-md vcpkg installation. The
 Linux and macOS builds pin their native sources in the platform build scripts.
-Each Unix wheel bundles shared libheif, libde265, and dav1d built from these
-sources:
+Each Unix wheel bundles shared libheif, libde265, and dav1d. The decoder
+components use these versions:
 
   * libheif 1.23.5
   * libde265 1.1.1
   * dav1d 1.5.5
   * wpd 0.2.0, at the exact git revision named in `Cargo.toml`
+  * tealdust 0.1.8, statically linked
 
 The native dependency versions and license expressions used by this build
 are recorded below. `wpd` is a Rust crate rather than a system library, but
 it is listed here because its x86-64 decode routines are hand-written NASM
 sources that the crate assembles and links into the plugin, so it ships the
-same way the C libraries above do. The remaining Rust crate licenses are
+same way the C libraries above do. tealdust is included here for its AV2
+decoder. The remaining Rust crate licenses are
 intentionally out of scope for this notice bundle.
 
 Project
@@ -59,6 +61,12 @@ wpd 0.2.0 (git revision 2e1400f00089a68c7939eb9593d5b49b1144b8e0)
   Notice and license text: LICENSES/wpd-COPYING.txt
   Upstream: https://github.com/halidecx/wpd
 
+tealdust 0.1.8
+  License: BSD 3-Clause License
+  Linkage: statically linked Rust crate
+  Usage: AV2 still-image decoder
+  Notice and license text: LICENSES/tealdust-LICENSE-BSD.txt
+  Upstream: https://github.com/awxkee/tealdust
 
 libstdc++ and libgcc_s, the GCC runtime libraries
   License: GNU General Public License, version 3, with the GCC Runtime Library

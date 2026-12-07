@@ -78,6 +78,9 @@ for _entry in sorted(FIXTURES.iterdir()):
     if _entry.suffix.lower() not in SKIP:
         SOURCES.append(_entry.name)
 
+# AV2 and AV1 share an extension but route to different decoders.
+SOURCES.append("av2-rgba8-lossless.avif")
+
 # Extensions that belong to some other format this tree owns, plus one it does
 # not know at all, plus the source's own in the other case.
 WRONG = [".bmp", ".jpg", ".dat"]

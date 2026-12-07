@@ -27,6 +27,7 @@
 //! of its samples, and it also offers `stream` for a png it can walk a row at a
 //! time, which is a fifth entry point rather than one of the four above.
 
+mod av2;
 pub mod avif;
 pub mod bmp;
 pub mod dds;

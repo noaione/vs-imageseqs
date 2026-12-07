@@ -213,7 +213,7 @@ pub fn identify(head: &[u8]) -> Option<Format> {
     if at(4, b"ftyp") {
         let brand = head.get(8..12).unwrap_or_default();
         return match brand {
-            b"avif" | b"avis" => Some(Format::Avif),
+            b"avif" | b"avis" | b"av02" => Some(Format::Avif),
             b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"heim" | b"heis"
             | b"hevm" | b"hevs" => Some(Format::Heif),
             _ => None,
@@ -580,6 +580,7 @@ mod tests {
             Some(Format::Webp)
         );
         assert_eq!(identify(b"\x00\x00\x00\x20ftypavif"), Some(Format::Avif));
+        assert_eq!(identify(b"\x00\x00\x00\x20ftypav02"), Some(Format::Avif));
         assert_eq!(identify(b"\x00\x00\x00\x20ftypheic"), Some(Format::Heif));
         assert_eq!(identify(b"\x00\x00\x00\x20ftypmif1"), Some(Format::Heif));
         // A brand neither container claims is not guessed at.

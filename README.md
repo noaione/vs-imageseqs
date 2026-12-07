@@ -74,7 +74,11 @@ consistent clip, so convert it before using those filters.
 ### supported formats
 
 PNG (including APNG), JPEG, BMP, GIF, ICO, TIFF, DDS, Farbfeld, WebP, AVIF,
-HEIF/HEIC, JPEG XL, JPEG 2000, EXR, HDR, PNM, QOI, and TGA.
+HEIF/HEIC, JPEG XL, JPEG 2000, EXR, HDR, PNM, QOI, and TGA. AVIF stills
+using AV2 are supported for 8-, 10-, and 12-bit gray, RGB, and YUV images.
+AV2 grids, sequences, clean apertures, premultiplied alpha, color YUV without a
+named matrix, and subsampled images with incompatible dimensions are not yet
+supported.
 
 Animated GIF, APNG, WebP, JPEG XL, AVIF, and HEIF/HEIC contribute their
 displayed timeline at the requested frame rate. Each file plays once; its loop
@@ -87,7 +91,8 @@ as YUV planes instead of RGB. Monochrome images are returned as gray.
 
 A subsampled frame has to be a whole multiple of its subsampling, so a picture
 whose width or height is not one is handed out the other way: a lossy WebP
-comes back as RGB, and an AVIF or HEIF at 4:4:4.
+comes back as RGB, and an AV1 AVIF or HEIF at 4:4:4. AV2 stills with
+incompatible dimensions are refused.
 
 ### color and metadata
 

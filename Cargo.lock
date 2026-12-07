@@ -362,6 +362,7 @@ dependencies = [
  "libheif-rs",
  "png",
  "qoi",
+ "tealdust",
  "tiff",
  "wpd",
  "zune-core",
@@ -788,6 +789,12 @@ name = "target-lexicon"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
+
+[[package]]
+name = "tealdust"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83aa96706535c77e42e6417cc225bcf01e8287c210336e93e51db079e95873ab"
 
 [[package]]
 name = "thiserror"

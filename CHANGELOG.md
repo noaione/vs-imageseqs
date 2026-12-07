@@ -2,6 +2,13 @@
 
 ## unreleased
 
+### added
+
+- Read AV2-coded AVIF stills with tealdust, including separate alpha and 8-,
+  10-, and 12-bit gray, RGB, and YUV frames. AV2 grids, sequences, clean
+  apertures, premultiplied alpha, color YUV without a named matrix, and incompatible
+  subsampling dimensions are not yet supported.
+
 ### changed
 
 - A tiled avif whose tiles this plugin can place is joined by the plugin itself,

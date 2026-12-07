@@ -87,6 +87,11 @@ pub fn image_info(
         return None;
     }
     let meta = Meta::read(&boxes, file_len)?;
+    if let Some(properties) = meta.primary_properties()
+        && properties.iter().any(|p| p.kind == b"av2C")
+    {
+        return super::av2::image_info(source, apply_rotation, file, orientation_of(&properties));
+    }
     // A container this reader will not decode is libheif's to describe and to
     // decode, and that is a decision the *container* makes rather than the
     // samples: a grid of tiles and a construction method this walker does not
@@ -230,6 +235,12 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     let metadata_started = Instant::now();
     let meta = Meta::read(&boxes, file_len)
         .ok_or_else(|| image_error("read the boxes of", label, "malformed item boxes"))?;
+    if meta
+        .primary_properties()
+        .is_some_and(|p| p.iter().any(|p| p.kind == b"av2C"))
+    {
+        return super::av2::decode(info, demand);
+    }
     // Three containers are not this reader's decode, and the walk above is what
     // tells them apart. [`handles`] claims every `.avif`, so this is where a
     // file is handed to the library that really reads it -- once, from the walk
@@ -1606,7 +1617,7 @@ fn read_references(payload: &[u8]) -> Option<References> {
 /// name decodes through the heif hook, whose color type this module cannot
 /// predict.
 fn has_avif_brand(boxes: &[u8]) -> bool {
-    const BRANDS: [&[u8]; 2] = [b"avif", b"avis"];
+    const BRANDS: [&[u8]; 3] = [b"avif", b"avis", b"av02"];
     let Some((major, _, rest)) = child_boxes(boxes, 0).and_then(|boxes| boxes.into_iter().next())
     else {
         return false;
