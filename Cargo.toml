@@ -17,7 +17,7 @@ rust-version = "1.95.0"
 [workspace.dependencies]
 imageseqs-core = { path = "crates/imageseqs-core", version = "0.4.2" }
 imageseqs = { path = "crates/imageseqs", version = "0.4.2" }
-thiserror = "2.0.20"
+thiserror = "2.0.21"
 # `zlib-rs` is the deflate backend, not just a writer concern: this one crate
 # inflates every png the reader decodes and deflates every png `PNGWrite`
 # produces, so the feature is worth what it is worth on both sides. without it

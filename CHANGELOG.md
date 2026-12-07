@@ -46,6 +46,11 @@
 - `ReadAlpha` is faster for an async consumer. JPEG 2000 read time is
   unchanged within a percent, and every pixel above is identical.
 
+### build
+
+- split up the crates
+- bump to dav1d 1.5.5, zune-core 0.5.4
+
 ## [0.4.2] - 2026-10-28
 
 ### fixed
