@@ -19,13 +19,12 @@
 //! container has to be refused rather than read past its own bounds.
 
 use std::{
-    fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     path::Path,
 };
 
 use crate::{
-    decoder::image_error,
+    decoder::{InputReader, image_error},
     error::{ImgSeqError, Result},
 };
 
@@ -151,7 +150,7 @@ pub struct Sequence {
 /// # Errors
 ///
 /// Returns [`ImgSeqError`] when the file holds a movie box that cannot be read.
-pub fn read(file: &mut BufReader<File>, path: &Path) -> Result<Option<Sequence>> {
+pub fn read(file: &mut InputReader, path: &Path) -> Result<Option<Sequence>> {
     let length = file
         .seek(SeekFrom::End(0))
         .map_err(|error| image_error("read", path, error))?;
@@ -224,7 +223,7 @@ pub fn read(file: &mut BufReader<File>, path: &Path) -> Result<Option<Sequence>>
 /// # Errors
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read.
-fn fill_structure(file: &mut BufReader<File>, data: &mut [u8], path: &Path) -> Result<()> {
+fn fill_structure(file: &mut InputReader, data: &mut [u8], path: &Path) -> Result<()> {
     let end = u64::try_from(data.len()).unwrap_or(u64::MAX);
     let mut at = 0u64;
     while at + 8 <= end {
@@ -713,14 +712,10 @@ const MAX_SAMPLES: usize = 1 << 22;
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs::File,
-        io::BufReader,
-        path::{Path, PathBuf},
-    };
+    use std::path::{Path, PathBuf};
 
     use super::{Crop, Sequence, read};
-    use crate::{decoder::image_error, error::Result};
+    use crate::error::Result;
 
     fn fixture(name: &str) -> PathBuf {
         crate::fixture(name)
@@ -728,8 +723,8 @@ mod tests {
 
     /// The walk through an open of its own, which is what a probe hands it.
     fn read_file(path: &Path) -> Result<Option<Sequence>> {
-        let file = File::open(path).map_err(|error| image_error("open", path, error))?;
-        read(&mut BufReader::new(file), path)
+        let mut reader = crate::decoder::Source::from_path(path).open_reader()?;
+        read(&mut reader, path)
     }
 
     /// An avif sequence states four samples whose durations are the ones the

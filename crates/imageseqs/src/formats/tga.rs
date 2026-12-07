@@ -32,13 +32,15 @@
 //! entry states none and can only be opaque.
 
 use std::{
-    fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     path::Path,
 };
 
 use crate::{
-    decoder::{DecodeTimings, DecodedImage, ImageInfo, Pixels, RowSink, RowStream, image_error},
+    decoder::{
+        DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, RowSink, RowStream, Source,
+        image_error,
+    },
     error::{ImgSeqError, Result},
     formats::bmp,
     layout::{ColorType, Orientation, SourceColorType},
@@ -544,7 +546,7 @@ pub fn image_info(
     route: Option<crate::formats::identify::Format>,
 ) -> Result<Option<ImageInfo>> {
     let data = image_head(path).map_err(|error| image_error("open", path, error))?;
-    image_info_headed(path, _apply_rotation, route, &data)
+    image_info_headed(&Source::from_path(path), _apply_rotation, route, &data)
 }
 
 /// [`image_info`] from a head the caller has already read.
@@ -556,14 +558,15 @@ pub fn image_info(
 ///
 /// Returns [`ImgSeqError`] when the file is one of ours and cannot be read.
 pub fn image_info_headed(
-    path: &Path,
+    source: &Source,
     _apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
     data: &[u8],
 ) -> Result<Option<ImageInfo>> {
-    if !route.map_or_else(
-        || owns(path),
-        |saved| saved == crate::formats::identify::Format::Tga,
+    if !crate::formats::identify::route_agrees_source(
+        route,
+        crate::formats::identify::Format::Tga,
+        source,
     ) {
         return Ok(None);
     }
@@ -575,7 +578,7 @@ pub fn image_info_headed(
     Ok(Some(ImageInfo {
         route: None,
         subimage: None,
-        path: path.to_path_buf(),
+        source: source.clone(),
         width: header.width,
         height: header.height,
         color_type: header.color_type(),
@@ -609,14 +612,15 @@ const HEAD_WINDOW: usize = 64 * 1024;
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read or its header cannot be
 /// parsed.
-fn prepare(path: &Path) -> Result<Option<(Header, BufReader<File>)>> {
-    let mut reader = BufReader::new(File::open(path).map_err(|e| image_error("open", path, e))?);
+fn prepare(source: &Source) -> Result<Option<(Header, InputReader)>> {
+    let label = source.label_path();
+    let mut reader = source.open_reader()?;
     let mut window = vec![0u8; HEAD_WINDOW];
     let read = reader
         .read(&mut window)
-        .map_err(|e| image_error("open", path, e))?;
+        .map_err(|e| image_error("open", label, e))?;
     window.truncate(read);
-    let header = header(&window).map_err(|e| image_error("decode", path, e))?;
+    let header = header(&window).map_err(|e| image_error("decode", label, e))?;
     if header.encoded
         || header.color_map.is_some()
         || header.raw_bytes_per_pixel != 3
@@ -630,7 +634,7 @@ fn prepare(path: &Path) -> Result<Option<(Header, BufReader<File>)>> {
         .seek(SeekFrom::Start(
             u64::try_from(header.data_offset).unwrap_or(0),
         ))
-        .map_err(|e| image_error("open", path, e))?;
+        .map_err(|e| image_error("open", label, e))?;
     Ok(Some((header, reader)))
 }
 
@@ -645,25 +649,25 @@ fn prepare(path: &Path) -> Result<Option<(Header, BufReader<File>)>> {
 /// every frame of a call.
 #[derive(Debug)]
 pub struct Rows {
-    path: std::path::PathBuf,
+    source: Source,
     /// What the header states, kept so a read does not parse it again.
     header: Option<Header>,
     /// The reader the preparation opened, positioned at the first byte of the
     /// raster. `None` is a stream that came from [`RowStream::duplicate`], which
     /// prepares itself on its way into a fill: duplicating cannot report the
     /// failure that opening and parsing can.
-    raster: Option<BufReader<File>>,
+    raster: Option<InputReader>,
 }
 
 impl Rows {
     /// The header and the reader positioned at the raster, prepared here when
     /// this stream is a duplicate that has not read anything yet.
-    fn raster(&mut self) -> Result<(&Header, &mut BufReader<File>)> {
+    fn raster(&mut self) -> Result<(&Header, &mut InputReader)> {
         if self.raster.is_none() {
-            let Some((header, reader)) = prepare(&self.path)? else {
+            let Some((header, reader)) = prepare(&self.source)? else {
                 return Err(ImgSeqError::new(format!(
                     "'{}' is no longer a targa this reader walks a row at a time",
-                    self.path.display()
+                    self.source.label_path().display()
                 )));
             };
             self.header = Some(header);
@@ -712,7 +716,7 @@ impl RowStream for Rows {
 
     fn duplicate(&self) -> Box<dyn RowStream> {
         Box::new(Self {
-            path: self.path.clone(),
+            source: self.source.clone(),
             header: None,
             raster: None,
         })
@@ -729,7 +733,7 @@ impl RowStream for Rows {
 /// Returns [`ImgSeqError`] when the header cannot be read back.
 #[inline(never)]
 pub fn stream(info: &ImageInfo) -> Result<Option<DecodedImage>> {
-    let Some((header, raster)) = prepare(&info.path)? else {
+    let Some((header, raster)) = prepare(&info.source)? else {
         return Ok(None);
     };
     Ok(Some(DecodedImage {
@@ -738,7 +742,7 @@ pub fn stream(info: &ImageInfo) -> Result<Option<DecodedImage>> {
         format: info.format,
         transform: info.transform,
         pixels: Pixels::Stream(Box::new(Rows {
-            path: info.path.clone(),
+            source: info.source.clone(),
             header: Some(header),
             raster: Some(raster),
         })),
@@ -758,15 +762,16 @@ pub fn stream(info: &ImageInfo) -> Result<Option<DecodedImage>> {
 /// Returns [`ImgSeqError`] when the file cannot be read or is malformed.
 #[inline(never)]
 pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
+    let label = info.label_path();
     let open_started = std::time::Instant::now();
-    let data = std::fs::read(&info.path).map_err(|error| image_error("open", &info.path, error))?;
+    let data = info.source.read_all()?;
     let open = open_started.elapsed();
 
-    let header = header(&data).map_err(|error| image_error("decode", &info.path, error))?;
+    let header = header(&data).map_err(|error| image_error("decode", label, error))?;
     if (header.width, header.height) != (info.width, info.height) {
         return Err(ImgSeqError::new(format!(
             "image '{}' changed after probing (was {}x{}, now {}x{})",
-            info.path.display(),
+            label.display(),
             info.width,
             info.height,
             header.width,
@@ -789,12 +794,12 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
         expand(&header, body)
     } else {
         let mut stored =
-            stored_pixels(&header, &data).map_err(|e| image_error("decode", &info.path, e))?;
+            stored_pixels(&header, &data).map_err(|e| image_error("decode", label, e))?;
         // The directions move stored bytes, so they run before any expansion.
         fix_orientation(&header, &mut stored);
         expand(&header, &stored)
     }
-    .map_err(|e| image_error("decode", &info.path, e))?;
+    .map_err(|e| image_error("decode", label, e))?;
     // The colour map and the widening arms write r,g,b themselves; a plain copy
     // leaves Targa's stored order, which is blue first.
     if header.color_map.is_none() && header.source != SourceColorType::Rgb5x1 {
@@ -834,7 +839,7 @@ mod tests {
     #[test]
     fn the_row_sink_reads_the_raster_a_row_at_a_time() {
         let path = fixture("tga-rgb24-topdown.tga");
-        let (header, mut reader) = prepare(&path)
+        let (header, mut reader) = prepare(&Source::from_path(&path))
             .expect("the fixture is readable")
             .expect("a top-down 24 bit targa is a row sink");
         let mut line = vec![0u8; header.width as usize * 3];

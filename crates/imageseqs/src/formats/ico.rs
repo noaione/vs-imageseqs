@@ -40,13 +40,12 @@
 //! handed out as a fully transparent picture.
 
 use std::{
-    fs::File,
-    io::{BufReader, Read, Seek},
+    io::{Read, Seek},
     path::Path,
 };
 
 use crate::{
-    decoder::{DecodeTimings, DecodedImage, ImageInfo, Pixels, image_error},
+    decoder::{DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, Source, image_error},
     error::{ImgSeqError, Result},
     formats::bmp,
     layout::{ColorType, Orientation, SourceColorType},
@@ -261,14 +260,16 @@ fn payload<'a>(data: &'a [u8], entry: Entry, path: &Path) -> Result<&'a [u8]> {
 ///
 /// Returns [`ImgSeqError`] when the file is one of ours and cannot be read.
 pub fn image_info(
-    path: &Path,
+    source: &Source,
     _apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
-    file: &mut BufReader<File>,
+    file: &mut InputReader,
 ) -> Result<Option<ImageInfo>> {
-    if !route.map_or_else(
-        || owns(path),
-        |saved| saved == crate::formats::identify::Format::Ico,
+    let label = source.label_path();
+    if !crate::formats::identify::route_agrees_source(
+        route,
+        crate::formats::identify::Format::Ico,
+        source,
     ) {
         return Ok(None);
     }
@@ -280,34 +281,34 @@ pub fn image_info(
     // anywhere in it, so a reader left anywhere else would silently describe a
     // shorter icon than the file holds.
     file.rewind()
-        .map_err(|error| image_error("open", path, error))?;
+        .map_err(|error| image_error("open", label, error))?;
     let mut data = Vec::new();
     file.read_to_end(&mut data)
-        .map_err(|error| image_error("open", path, error))?;
+        .map_err(|error| image_error("open", label, error))?;
     // An icon directory starts with a zero word and a type of one or two. A
     // file that does not is not an icon however it is named.
     let reserved = u16::from_le_bytes([*data.first().unwrap_or(&1), *data.get(1).unwrap_or(&0)]);
     if reserved != 0 || data.len() < DIRECTORY {
         return Ok(None);
     }
-    let (_, entries) = entries(&data).map_err(|error| image_error("identify", path, error))?;
-    let index = best_index(&entries).map_err(|error| image_error("identify", path, error))?;
+    let (_, entries) = entries(&data).map_err(|error| image_error("identify", label, error))?;
+    let index = best_index(&entries).map_err(|error| image_error("identify", label, error))?;
     let entry = entries[index];
-    let payload = payload(&data, entry, path)?;
+    let payload = payload(&data, entry, label)?;
 
     // The payload decides the size, not the directory: a directory entry stores
     // its dimensions in one byte, and the picture is what the file really
     // holds.
     let (width, height) = if payload.starts_with(PNG_SIGNATURE) {
-        png_dimensions(payload, path)?
+        png_dimensions(payload, label)?
     } else {
-        let header = dib_header(payload, path)?;
+        let header = dib_header(payload, label)?;
         (header.width, header.height)
     };
     if !entry.matches(width, height) {
         return Err(image_error(
             "identify",
-            path,
+            label,
             format!(
                 "the directory says {}x{} and the payload holds {width}x{height}",
                 entry.real_width(),
@@ -319,7 +320,7 @@ pub fn image_info(
     Ok(Some(ImageInfo {
         route: None,
         subimage: Some(index),
-        path: path.to_path_buf(),
+        source: source.clone(),
         width,
         height,
         // Every icon this reader takes is handed out as r,g,b,a: a PNG payload
@@ -359,8 +360,9 @@ pub fn image_info_at(
     apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
 ) -> Result<Option<ImageInfo>> {
-    let file = File::open(path).map_err(|error| image_error("open", path, error))?;
-    image_info(path, apply_rotation, route, &mut BufReader::new(file))
+    let source = Source::from_path(path);
+    let mut reader = source.open_reader()?;
+    image_info(&source, apply_rotation, route, &mut reader)
 }
 
 /// Decodes an icon into one interleaved buffer.
@@ -371,28 +373,29 @@ pub fn image_info_at(
 /// a subtype this reader does not implement.
 #[inline(never)]
 pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
+    let label = info.label_path();
     let open_started = std::time::Instant::now();
-    let data = std::fs::read(&info.path).map_err(|error| image_error("open", &info.path, error))?;
+    let data = info.source.read_all()?;
     let open = open_started.elapsed();
 
-    let (_, entries) = entries(&data).map_err(|error| image_error("decode", &info.path, error))?;
+    let (_, entries) = entries(&data).map_err(|error| image_error("decode", label, error))?;
     // The probe recorded which entry it described, so a decode of that
     // `ImageInfo` reads the same payload rather than scoring the directory
     // again; an `ImageInfo` built by hand has none and selects one here.
     let index = match info.subimage {
         Some(index) => index,
-        None => best_index(&entries).map_err(|error| image_error("decode", &info.path, error))?,
+        None => best_index(&entries).map_err(|error| image_error("decode", label, error))?,
     };
     let entry = *entries
         .get(index)
-        .ok_or_else(|| image_error("decode", &info.path, "the selected entry is out of range"))?;
-    let payload = payload(&data, entry, &info.path)?;
+        .ok_or_else(|| image_error("decode", label, "the selected entry is out of range"))?;
+    let payload = payload(&data, entry, label)?;
 
     let read_started = std::time::Instant::now();
     let buffer = if payload.starts_with(PNG_SIGNATURE) {
-        decode_png(payload, &info.path)?
+        decode_png(payload, label)?
     } else {
-        decode_dib(payload, &info.path)?
+        decode_dib(payload, label)?
     };
     let read = read_started.elapsed();
 

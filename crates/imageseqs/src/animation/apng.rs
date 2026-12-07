@@ -12,16 +12,15 @@
 //! [`super::AnimationSource`] asks for on this adapter's behalf.
 
 use std::{
-    fs::File,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    io::{BufRead, Read, Seek, SeekFrom},
+    path::Path,
 };
 
 use crate::layout::ColorType;
 use png::{BitDepth, BlendOp, Decoder, DisposeOp, Reader};
 
 use crate::{
-    decoder::{DecodeTimings, DecodedImage, Pixels, image_error},
+    decoder::{DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, Source, image_error},
     error::{ImgSeqError, Result},
 };
 
@@ -74,15 +73,15 @@ pub(crate) fn reset_frames_decoded() {
 /// Returns [`ImgSeqError`] when the file is an APNG whose structure or timeline
 /// cannot be read.
 pub fn segment_info(
-    path: &Path,
-    info: crate::decoder::ImageInfo,
+    info: ImageInfo,
     fps: Rate,
-    file: &mut BufReader<File>,
+    file: &mut InputReader,
 ) -> Result<Option<SegmentInfo>> {
+    let label = info.label_path();
     // The `png` crate's reader borrows the probe's open, so what it states is
     // copied out of it before the chunk walk below wants the same handle.
     let (frames, canvas) = {
-        let reader = open_over(file, path)?;
+        let reader = open_over(file, label)?;
         let Some(animation) = reader.info().animation_control() else {
             return Ok(None);
         };
@@ -96,16 +95,21 @@ pub fn segment_info(
         if animation.num_frames == 0 {
             return Err(ImgSeqError::new(format!(
                 "animated image '{}' states no frames",
-                path.display()
+                label.display()
             )));
         }
         (animation.num_frames as usize, reader.info().size())
     };
 
-    let (rate, presentations) = timing(file, path, frames)?;
+    let (rate, presentations) = timing(file, label, frames)?;
     let source = std::sync::Arc::new(AnimationSource::new(
-        path.to_path_buf(),
-        Box::new(PngDecoder::open(path, canvas, info.transform, info.format)?),
+        info.source.clone(),
+        Box::new(PngDecoder::open(
+            &info.source,
+            canvas,
+            info.transform,
+            info.format,
+        )?),
     ));
     Ok(Some(SegmentInfo {
         info,
@@ -131,7 +135,7 @@ pub fn segment_info(
 /// Returns [`ImgSeqError`] when the file cannot be read or states fewer frames
 /// than that chunk counted.
 fn timing(
-    file: &mut BufReader<File>,
+    file: &mut InputReader,
     path: &Path,
     expected: usize,
 ) -> Result<(Rate, Vec<Presentation>)> {
@@ -273,17 +277,14 @@ fn delay_ms(num: u16, denominator: u16) -> i64 {
 ///
 /// A stream with no index keeps this reader for the life of the source rather than
 /// for the length of a description, so it opens for itself.
-fn open(path: &Path) -> Result<Reader<BufReader<File>>> {
-    let file = File::open(path).map_err(|error| image_error("open", path, error))?;
-    read_info(BufReader::new(file), path)
+fn open(source: &Source) -> Result<Reader<InputReader>> {
+    let reader = source.open_reader()?;
+    read_info(reader, source.label_path())
 }
 
 /// The same reader over an open the caller already holds, which is what the probe
 /// hands this adapter while it looks for a timeline.
-fn open_over<'a>(
-    file: &'a mut BufReader<File>,
-    path: &Path,
-) -> Result<Reader<&'a mut BufReader<File>>> {
+fn open_over<'a>(file: &'a mut InputReader, path: &Path) -> Result<Reader<&'a mut InputReader>> {
     read_info(file, path)
 }
 
@@ -299,7 +300,7 @@ fn read_info<R: BufRead + Seek>(file: R, path: &Path) -> Result<Reader<R>> {
         .map_err(|error| image_error("decode", path, error))
 }
 
-fn canvas_bytes(reader: &Reader<BufReader<File>>, path: &Path) -> Result<usize> {
+fn canvas_bytes(reader: &Reader<InputReader>, path: &Path) -> Result<usize> {
     reader.output_buffer_size().ok_or_else(|| {
         ImgSeqError::new(format!(
             "animated image '{}' is too large for this platform",
@@ -314,7 +315,7 @@ fn canvas_bytes(reader: &Reader<BufReader<File>>, path: &Path) -> Result<usize> 
 /// presentation only has to decode that one. A backward request restarts the
 /// pass from the first frame, which the shared source does by dropping this.
 struct PngSource {
-    path: PathBuf,
+    image_source: Source,
     width: u32,
     height: u32,
     /// How the pixels are rearranged as they are written, from the probe: a
@@ -350,23 +351,23 @@ struct Rect {
 
 impl PngSource {
     fn new(
-        path: &Path,
+        image_source: &Source,
         canvas: (u32, u32),
         transform: crate::pixel::Transform,
         format: crate::pixel::PixelFormat,
     ) -> Result<Self> {
-        let reader = open(path)?;
+        let reader = open(image_source)?;
         let source_color_type = reader.info().color_type;
         let color_type = color_of(source_color_type).ok_or_else(|| {
             ImgSeqError::new(format!(
                 "animated image '{}' holds an indexed frame, which is not an animation this reader hands out",
-                path.display()
+                image_source.label_path().display()
             ))
         })?;
         let sixteen_bit = reader.info().bit_depth == BitDepth::Sixteen;
         let (width, height) = canvas;
         Ok(Self {
-            path: path.to_path_buf(),
+            image_source: image_source.clone(),
             width,
             height,
             transform,
@@ -385,15 +386,15 @@ impl PngSource {
     /// returns it.
     fn next_presentation(
         &mut self,
-        reader: &mut Reader<BufReader<File>>,
+        reader: &mut Reader<InputReader>,
         buffer: &mut [u8],
     ) -> Result<DecodedImage> {
         loop {
             #[cfg(test)]
             FRAMES_DECODED.with(|count| count.set(count.get() + 1));
-            reader
-                .next_frame(buffer)
-                .map_err(|error| crate::decoder::image_error("decode", &self.path, error))?;
+            reader.next_frame(buffer).map_err(|error| {
+                crate::decoder::image_error("decode", self.image_source.label_path(), error)
+            })?;
             let Some(control) = reader.info().frame_control().copied() else {
                 // The poster: shown only by a reader that does not know APNG,
                 // so it is neither composited nor handed out.
@@ -483,7 +484,7 @@ impl PngSource {
             let Some(source) = buffer.get(source_start..source_end) else {
                 return Err(ImgSeqError::new(format!(
                     "animated image '{}' states a {}x{} frame outside its own data",
-                    self.path.display(),
+                    self.image_source.label_path().display(),
                     rect.width,
                     rect.height
                 )));
@@ -495,7 +496,7 @@ impl PngSource {
                 let Some(target) = self.canvas.get_mut(target_at..target_at + pixel) else {
                     return Err(ImgSeqError::new(format!(
                         "animated image '{}' states a frame outside its canvas",
-                        self.path.display()
+                        self.image_source.label_path().display()
                     )));
                 };
                 if control.blend_op == BlendOp::Over
@@ -596,7 +597,7 @@ impl PngSource {
         if !inside {
             return Err(ImgSeqError::new(format!(
                 "animated image '{}' places a {}x{} frame at {},{} outside its {}x{} canvas",
-                self.path.display(),
+                self.image_source.label_path().display(),
                 control.width,
                 control.height,
                 control.x_offset,
@@ -796,7 +797,7 @@ const fn channels(color_type: png::ColorType) -> usize {
 /// One pass over the file, which is what the shared source keeps per request.
 pub struct PngDecoder {
     source: PngSource,
-    reader: Reader<BufReader<File>>,
+    reader: Reader<InputReader>,
     buffer: Vec<u8>,
     /// The next presentation this pass will produce.
     next: usize,
@@ -804,15 +805,15 @@ pub struct PngDecoder {
 
 impl PngDecoder {
     fn open(
-        path: &Path,
+        image_source: &Source,
         canvas: (u32, u32),
         transform: crate::pixel::Transform,
         format: crate::pixel::PixelFormat,
     ) -> Result<Self> {
-        let reader = open(path)?;
-        let buffer = vec![0u8; canvas_bytes(&reader, path)?];
+        let reader = open(image_source)?;
+        let buffer = vec![0u8; canvas_bytes(&reader, image_source.label_path())?];
         Ok(Self {
-            source: PngSource::new(path, canvas, transform, format)?,
+            source: PngSource::new(image_source, canvas, transform, format)?,
             reader,
             buffer,
             next: 0,
@@ -822,10 +823,10 @@ impl PngDecoder {
     /// Restarts the pass, which is what a backward request needs on a stream
     /// with no index.
     fn restart(&mut self) -> Result<()> {
-        self.reader = open(&self.source.path)?;
-        self.buffer = vec![0u8; canvas_bytes(&self.reader, &self.source.path)?];
+        self.reader = open(&self.source.image_source)?;
+        self.buffer = vec![0u8; canvas_bytes(&self.reader, self.source.image_source.label_path())?];
         self.source = PngSource::new(
-            &self.source.path,
+            &self.source.image_source,
             (self.source.width, self.source.height),
             self.source.transform,
             self.source.format,

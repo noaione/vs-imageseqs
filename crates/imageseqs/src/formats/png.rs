@@ -16,9 +16,8 @@
 //! set, so the two cannot disagree about the picture they describe.
 
 use std::{
-    fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    io::{BufRead, Read, Seek, SeekFrom},
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -27,7 +26,8 @@ use crate::layout::ColorType;
 use crate::{
     color::Cicp,
     decoder::{
-        DecodeTimings, DecodedImage, Demand, ImageInfo, Pixels, RowSink, RowStream, image_error,
+        DecodeTimings, DecodedImage, Demand, ImageInfo, InputReader, Pixels, RowSink, RowStream,
+        Source as ImageSource, image_error,
     },
     error::{ImgSeqError, Result},
     exif::orientation_of,
@@ -67,7 +67,7 @@ pub fn owns(path: &Path) -> bool {
 /// The png reader has the file partway through its header by now and the walk
 /// below reads chunks from the signature, so this rewinds first: a chunk list
 /// that starts in the middle of one is not a chunk list.
-fn cicp_of(file: &mut BufReader<File>) -> Option<Cicp> {
+fn cicp_of(file: &mut InputReader) -> Option<Cicp> {
     file.seek(SeekFrom::Start(0)).ok()?;
     cicp_from(&mut *file)
 }
@@ -140,19 +140,17 @@ fn cicp_chunk(payload: &[u8]) -> Option<Cicp> {
 /// Returns [`ImgSeqError`] when the file cannot be read or its header cannot be
 /// parsed.
 pub fn image_info(
-    path: &Path,
+    source: &ImageSource,
     apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
-    file: &mut BufReader<File>,
+    file: &mut InputReader,
 ) -> Result<Option<ImageInfo>> {
+    let label = source.label_path();
     // The content decides, not the name. This asked the extension, which is the
     // one thing plan 34 is about: the decode next door answered from the bytes, so
     // a renamed page was *described* by one reader and *decoded* by another, and
     // that only ever worked while the generic decoder could describe it too.
-    if !route.map_or_else(
-        || owns(path),
-        |saved| saved == crate::formats::identify::Format::Png,
-    ) {
+    if !identify::route_agrees_source(route, crate::formats::identify::Format::Png, source) {
         return Ok(None);
     }
     // The png reader borrows the open it is handed, so what it states is copied
@@ -168,12 +166,12 @@ pub fn image_info(
         decoder.set_transformations(png::Transformations::EXPAND);
         let reader = decoder
             .read_info()
-            .map_err(|error| image_error("create decoder for", path, error))?;
+            .map_err(|error| image_error("create decoder for", label, error))?;
         let header = reader.info();
         (
             header.width,
             header.height,
-            expanded_color_type(reader.output_color_type(), path)?,
+            expanded_color_type(reader.output_color_type(), label)?,
             header.icc_profile.is_some(),
             header
                 .icc_profile
@@ -190,7 +188,7 @@ pub fn image_info(
     Ok(Some(ImageInfo {
         route: None,
         subimage: None,
-        path: path.to_path_buf(),
+        source: source.clone(),
         width,
         height,
         color_type,
@@ -212,7 +210,7 @@ pub fn image_info(
         format: PixelFormat::from_color_type(color_type).ok_or_else(|| {
             ImgSeqError::new(format!(
                 "image '{}' has a colour type this plugin has no format for",
-                path.display()
+                label.display()
             ))
         })?,
     }))
@@ -226,8 +224,9 @@ pub fn image_info_at(
     apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
 ) -> Result<Option<ImageInfo>> {
-    let file = File::open(path).map_err(|error| image_error("open", path, error))?;
-    image_info(path, apply_rotation, route, &mut BufReader::new(file))
+    let source = ImageSource::from_path(path);
+    let mut reader = source.open_reader()?;
+    image_info(&source, apply_rotation, route, &mut reader)
 }
 
 /// The layout the png crate's expanded output is written as.
@@ -377,12 +376,12 @@ fn expanded_type(color_type: ColorType) -> Option<(png::ColorType, png::BitDepth
 /// [`Rows::fill`] would otherwise open the file a second time and parse the
 /// header again to reach the same place.
 fn walkable(
-    path: &Path,
+    source: &ImageSource,
     info: &ImageInfo,
     preserve_palette: bool,
-) -> Option<(Walkable, png::Reader<BufReader<File>>)> {
-    let file = File::open(path).ok()?;
-    let mut decoder = png::Decoder::new(BufReader::new(file));
+) -> Option<(Walkable, png::Reader<InputReader>)> {
+    let reader_io = source.open_reader().ok()?;
+    let mut decoder = png::Decoder::new(reader_io);
     // The same transformation `image`'s own png decoder sets, so the samples
     // this walk places are the samples that decoder would have produced.
     decoder.set_transformations(png::Transformations::EXPAND);
@@ -412,9 +411,9 @@ fn walkable(
         // `fill` needs is one opened with `IDENTITY` -- the reader above is the
         // `EXPAND` one this decision was made with, and it would hand over rgb,
         // which `fill` refuses as a file that changed after probing. So a palette
-        // page opens the file twice and every other page once.
-        let file = File::open(path).ok()?;
-        let mut decoder = png::Decoder::new(BufReader::new(file));
+        // page opens the source twice and every other page once.
+        let reader_io = source.open_reader().ok()?;
+        let mut decoder = png::Decoder::new(reader_io);
         decoder.set_transformations(png::Transformations::IDENTITY);
         let indices = decoder.read_info().ok()?;
         return Some((
@@ -455,7 +454,7 @@ fn walkable(
 /// the demand of the call changes nothing here: a colour-only read reads the
 /// alpha samples and drops them.
 struct Rows {
-    path: PathBuf,
+    image_source: ImageSource,
     width: u32,
     height: u32,
     color_type: ColorType,
@@ -467,7 +466,7 @@ struct Rows {
     /// The reader the walk opened, already positioned on the rows. It is taken by
     /// the first fill, and `None` on a stream that came from `duplicate`, which
     /// opens its own on the way into a fill.
-    reader: Option<png::Reader<BufReader<File>>>,
+    reader: Option<png::Reader<InputReader>>,
 }
 
 /// `png::Reader` is not `Debug`, so a row stream prints what it was told rather
@@ -476,7 +475,7 @@ struct Rows {
 impl std::fmt::Debug for Rows {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("png::Rows")
-            .field("path", &self.path)
+            .field("image_source", &self.image_source)
             .field("width", &self.width)
             .field("height", &self.height)
             .field("color_type", &self.color_type)
@@ -494,7 +493,7 @@ impl std::fmt::Debug for Rows {
 /// a sequence of them decides once per path.
 #[inline(never)]
 pub fn stream(info: &ImageInfo, demand: Demand) -> Option<Pixels> {
-    if !identify::route_agrees(info.route, Format::Png, &info.path)
+    if !identify::route_agrees_source(info.route, Format::Png, &info.source)
         || info.transform != Transform::IDENTITY
     {
         return None;
@@ -511,7 +510,7 @@ pub fn stream(info: &ImageInfo, demand: Demand) -> Option<Pixels> {
     // The colour type has to be one this walk has a layout for, which is the
     // same set `expanded_type` answers for.
     let layout = Layout::of(info.color_type)?;
-    let (header, reader) = walkable(&info.path, info, demand.preserve_palette)?;
+    let (header, reader) = walkable(&info.source, info, demand.preserve_palette)?;
     // The probe and this walk have to be describing the same picture, or the
     // frame the clip sized from the probe is not the frame these rows fit. The
     // colour type each source needs is checked by `walkable`, which is the only
@@ -520,7 +519,7 @@ pub fn stream(info: &ImageInfo, demand: Demand) -> Option<Pixels> {
         return None;
     }
     Some(Pixels::Stream(Box::new(Rows {
-        path: info.path.clone(),
+        image_source: info.source.clone(),
         width: info.width,
         height: info.height,
         color_type: info.color_type,
@@ -548,30 +547,30 @@ pub fn stream(info: &ImageInfo, demand: Demand) -> Option<Pixels> {
 /// Returns [`ImgSeqError`] when the file is interlaced and cannot be decoded.
 #[inline(never)]
 pub fn decode(info: &ImageInfo, demand: Demand) -> Result<Option<DecodedImage>> {
-    if !identify::route_agrees(info.route, Format::Png, &info.path) {
+    let label = info.label_path();
+    if !identify::route_agrees_source(info.route, Format::Png, &info.source) {
         return Ok(None);
     }
     let open_started = Instant::now();
     if demand.preserve_palette {
-        let file =
-            File::open(&info.path).map_err(|error| image_error("open", &info.path, error))?;
-        let mut raw_decoder = png::Decoder::new(BufReader::new(file));
+        let reader_io = info.source.open_reader()?;
+        let mut raw_decoder = png::Decoder::new(reader_io);
         raw_decoder.set_transformations(png::Transformations::IDENTITY);
         let mut raw_reader = raw_decoder
             .read_info()
-            .map_err(|error| image_error("create decoder for", &info.path, error))?;
+            .map_err(|error| image_error("create decoder for", label, error))?;
         if raw_reader.info().color_type == png::ColorType::Indexed {
             let open = open_started.elapsed();
             let decoded = decode_indexed_png(&mut raw_reader, info, open)?;
             return Ok(Some(decoded));
         }
     }
-    let file = File::open(&info.path).map_err(|error| image_error("open", &info.path, error))?;
-    let mut decoder = png::Decoder::new(BufReader::new(file));
+    let reader_io = info.source.open_reader()?;
+    let mut decoder = png::Decoder::new(reader_io);
     decoder.set_transformations(png::Transformations::EXPAND);
     let mut reader = decoder
         .read_info()
-        .map_err(|error| image_error("create decoder for", &info.path, error))?;
+        .map_err(|error| image_error("create decoder for", label, error))?;
     // The walk places a row in the frame as it reads it, so it needs the picture
     // the file holds to be the picture the frame is: no Adam7 passes, nothing to
     // rearrange afterwards, and no animation control chunk, because the walk reads
@@ -586,7 +585,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<Option<DecodedImage>> 
     {
         return Ok(None);
     }
-    let color_type = expanded_color_type(reader.output_color_type(), &info.path)?;
+    let color_type = expanded_color_type(reader.output_color_type(), label)?;
     // The probe and this read have to be describing the same picture, or the frame
     // the clip sized from the probe is not the frame these samples fit. A
     // disagreement is left to the generic path, which re-reads the file and
@@ -598,14 +597,14 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<Option<DecodedImage>> 
     let size = reader.output_buffer_size().ok_or_else(|| {
         ImgSeqError::new(format!(
             "image '{}' states a picture too large to hold",
-            info.path.display()
+            label.display()
         ))
     })?;
     let mut buffer = vec![0u8; size];
     let read_started = Instant::now();
     reader
         .next_frame(&mut buffer)
-        .map_err(|error| image_error("decode", &info.path, error))?;
+        .map_err(|error| image_error("decode", label, error))?;
     let read = read_started.elapsed();
     Ok(Some(DecodedImage {
         width: info.width,
@@ -625,18 +624,19 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<Option<DecodedImage>> 
     }))
 }
 
-fn decode_indexed_png(
-    reader: &mut png::Reader<BufReader<File>>,
+fn decode_indexed_png<R: BufRead + Seek>(
+    reader: &mut png::Reader<R>,
     info: &ImageInfo,
     open: Duration,
 ) -> Result<DecodedImage> {
+    let label = info.label_path();
     let png_info = reader.info();
     let width = png_info.width;
     let height = png_info.height;
     if (width, height) != (info.width, info.height) {
         return Err(image_error(
             "decode",
-            &info.path,
+            label,
             "image dimensions changed after probing",
         ));
     }
@@ -644,18 +644,18 @@ fn decode_indexed_png(
     if !matches!(bits, 1 | 2 | 4 | 8) {
         return Err(image_error(
             "decode",
-            &info.path,
+            label,
             format!("unsupported indexed PNG bit depth {bits}"),
         ));
     }
     let plte = png_info
         .palette
         .as_deref()
-        .ok_or_else(|| image_error("decode", &info.path, "indexed PNG has no PLTE chunk"))?;
+        .ok_or_else(|| image_error("decode", label, "indexed PNG has no PLTE chunk"))?;
     if plte.is_empty() || !plte.len().is_multiple_of(3) {
         return Err(image_error(
             "decode",
-            &info.path,
+            label,
             "indexed PNG has malformed PLTE",
         ));
     }
@@ -674,14 +674,14 @@ fn decode_indexed_png(
     let size = reader.output_buffer_size().ok_or_else(|| {
         ImgSeqError::new(format!(
             "image '{}' states a picture too large to hold",
-            info.path.display()
+            label.display()
         ))
     })?;
     let mut raw = vec![0u8; size];
     let read_started = Instant::now();
     let frame_info = reader
         .next_frame(&mut raw)
-        .map_err(|error| image_error("decode", &info.path, error))?;
+        .map_err(|error| image_error("decode", label, error))?;
     let read = read_started.elapsed();
 
     let w = width as usize;
@@ -900,18 +900,18 @@ fn missing_colour_planes() -> ImgSeqError {
 
 impl RowStream for Rows {
     fn fill(&mut self, sink: RowSink<'_>) -> Result<DecodeTimings> {
+        let label = self.image_source.label_path();
         let open_started = Instant::now();
-        // The walk that answered `stream` opened this file and is already holding the
+        // The walk that answered `stream` opened this source and is already holding the
         // reader the rows come out of, so the common case opens nothing and parses no
         // header a second time. A stream that came from `duplicate` has no reader of
         // its own -- a reader is a position, and duplicating cannot share one -- so it
-        // opens the file here, the way the netpbm reader does.
+        // opens the source here, the way the netpbm reader does.
         let mut reader = match self.reader.take() {
             Some(reader) => reader,
             None => {
-                let file = File::open(&self.path)
-                    .map_err(|error| image_error("open", &self.path, error))?;
-                let mut decoder = png::Decoder::new(BufReader::new(file));
+                let reader_io = self.image_source.open_reader()?;
+                let mut decoder = png::Decoder::new(reader_io);
                 // A palette page is expanded here, so it is read as the indices it holds;
                 // everything else arrives as the colour type the frame is.
                 decoder.set_transformations(match self.source {
@@ -920,7 +920,7 @@ impl RowStream for Rows {
                 });
                 decoder
                     .read_info()
-                    .map_err(|error| image_error("decode", &self.path, error))?
+                    .map_err(|error| image_error("decode", label, error))?
             }
         };
         let open = open_started.elapsed();
@@ -948,7 +948,7 @@ impl RowStream for Rows {
         if geometry != (self.width, self.height, false, false) || output != expected {
             return Err(ImgSeqError::new(format!(
                 "png '{}' changed after probing",
-                self.path.display()
+                label.display()
             )));
         }
 
@@ -963,15 +963,15 @@ impl RowStream for Rows {
                 .saturating_mul(layout.channels)
                 .saturating_mul(layout.sample_bytes),
         };
-        let mut placer = Placer::new(layout, sink, self.width, source_row_bytes, &self.path)?;
+        let mut placer = Placer::new(layout, sink, self.width, source_row_bytes, label)?;
 
         let read_started = Instant::now();
         let mut row = 0usize;
         while let Some(line) = reader
             .next_row()
-            .map_err(|error| image_error("decode", &self.path, error))?
+            .map_err(|error| image_error("decode", label, error))?
         {
-            placer.check_row(line.data(), &self.path)?;
+            placer.check_row(line.data(), label)?;
             match &self.source {
                 Source::Indices(palette) => placer.place_indices(line.data(), row, palette)?,
                 Source::Expanded(_) => placer.place(line.data(), row)?,
@@ -982,7 +982,7 @@ impl RowStream for Rows {
         if row != usize::try_from(self.height).unwrap_or(usize::MAX) {
             return Err(ImgSeqError::new(format!(
                 "png '{}' holds {row} rows, but its header states {}",
-                self.path.display(),
+                label.display(),
                 self.height
             )));
         }
@@ -1006,7 +1006,7 @@ impl RowStream for Rows {
 
     fn duplicate(&self) -> Box<dyn RowStream> {
         Box::new(Self {
-            path: self.path.clone(),
+            image_source: self.image_source.clone(),
             width: self.width,
             height: self.height,
             color_type: self.color_type,

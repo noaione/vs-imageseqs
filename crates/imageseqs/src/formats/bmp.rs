@@ -44,14 +44,14 @@
 //! CMYK bit counts.
 
 use std::{
-    fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     path::Path,
 };
 
 use crate::{
     decoder::{
-        DecodeTimings, DecodedImage, Demand, ImageInfo, Pixels, RowSink, RowStream, image_error,
+        DecodeTimings, DecodedImage, Demand, ImageInfo, InputReader, Pixels, RowSink, RowStream,
+        Source, image_error,
     },
     error::{ImgSeqError, Result},
     layout::{ColorType, Orientation, SourceColorType},
@@ -626,24 +626,25 @@ fn raster_fits(header: &Header, length: u64) -> bool {
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read, its header cannot be
 /// parsed, or it holds fewer pixels than the header states.
-fn prepare(path: &Path) -> Result<Option<(Header, BufReader<File>)>> {
-    let mut reader = BufReader::new(File::open(path).map_err(|e| image_error("open", path, e))?);
+fn prepare(source: &Source) -> Result<Option<(Header, InputReader)>> {
+    let label = source.label_path();
+    let mut reader = source.open_reader()?;
     let mut window = vec![0u8; HEAD_WINDOW];
     let read = reader
         .read(&mut window)
-        .map_err(|e| image_error("open", path, e))?;
+        .map_err(|e| image_error("open", label, e))?;
     window.truncate(read);
     // A bare DIB has no file header at all, so the same probe the route used
     // decides which of the format's two headers to read here.
     let file_header = !crate::formats::identify::is_bare_dib(&window);
-    let header = header(&window, 0, file_header).map_err(|e| image_error("decode", path, e))?;
+    let header = header(&window, 0, file_header).map_err(|e| image_error("decode", label, e))?;
     if header.has_alpha || matches!(header.image_type, ImageType::Rle4 | ImageType::Rle8) {
         return Ok(None);
     }
     let (_, needed) = geometry(&header)?;
     let length = reader
         .seek(SeekFrom::End(0))
-        .map_err(|e| image_error("open", path, e))?;
+        .map_err(|e| image_error("open", label, e))?;
     let offset = u64::try_from(header.data_offset).unwrap_or(u64::MAX);
     if offset.saturating_add(u64::try_from(needed).unwrap_or(u64::MAX)) > length {
         return Err(ImgSeqError::new(format!(
@@ -653,7 +654,7 @@ fn prepare(path: &Path) -> Result<Option<(Header, BufReader<File>)>> {
     }
     reader
         .seek(SeekFrom::Start(offset))
-        .map_err(|e| image_error("open", path, e))?;
+        .map_err(|e| image_error("open", label, e))?;
     Ok(Some((header, reader)))
 }
 
@@ -673,25 +674,25 @@ fn prepare(path: &Path) -> Result<Option<(Header, BufReader<File>)>> {
 /// this does not have.
 #[derive(Debug)]
 pub struct Rows {
-    path: std::path::PathBuf,
+    source: Source,
     /// What the header states, kept so a read does not parse it again.
     header: Option<Header>,
     /// The reader the preparation opened, positioned at the first byte of the
     /// pixels. `None` is a stream that came from [`RowStream::duplicate`], which
     /// prepares itself on its way into a fill: duplicating cannot report the
     /// failure that opening and parsing can.
-    raster: Option<BufReader<File>>,
+    raster: Option<InputReader>,
 }
 
 impl Rows {
     /// The header and the reader positioned at the pixels, prepared here when
     /// this stream is a duplicate that has not read anything yet.
-    fn raster(&mut self) -> Result<(&Header, &mut BufReader<File>)> {
+    fn raster(&mut self) -> Result<(&Header, &mut InputReader)> {
         if self.raster.is_none() {
-            let Some((header, reader)) = prepare(&self.path)? else {
+            let Some((header, reader)) = prepare(&self.source)? else {
                 return Err(ImgSeqError::new(format!(
                     "'{}' is no longer a bitmap this reader walks a row at a time",
-                    self.path.display()
+                    self.source.label_path().display()
                 )));
             };
             self.header = Some(header);
@@ -765,7 +766,7 @@ impl RowStream for Rows {
 
     fn duplicate(&self) -> Box<dyn RowStream> {
         Box::new(Self {
-            path: self.path.clone(),
+            source: self.source.clone(),
             header: None,
             raster: None,
         })
@@ -782,7 +783,7 @@ impl RowStream for Rows {
 /// Returns [`ImgSeqError`] when the header cannot be read back.
 #[inline(never)]
 pub fn stream(info: &ImageInfo, demand: Demand) -> Result<Option<DecodedImage>> {
-    let Some((header, raster)) = prepare(&info.path)? else {
+    let Some((header, raster)) = prepare(&info.source)? else {
         return Ok(None);
     };
     if demand.preserve_palette
@@ -799,7 +800,7 @@ pub fn stream(info: &ImageInfo, demand: Demand) -> Result<Option<DecodedImage>> 
         format: info.format,
         transform: info.transform,
         pixels: Pixels::Stream(Box::new(Rows {
-            path: info.path.clone(),
+            source: info.source.clone(),
             header: Some(header),
             raster: Some(raster),
         })),
@@ -1154,7 +1155,7 @@ pub fn image_info(
     route: Option<crate::formats::identify::Format>,
 ) -> Result<Option<ImageInfo>> {
     let data = image_head(path).map_err(|error| image_error("open", path, error))?;
-    image_info_headed(path, _apply_rotation, route, &data)
+    image_info_headed(&Source::from_path(path), _apply_rotation, route, &data)
 }
 
 /// [`image_info`] from a head the caller has already read.
@@ -1166,14 +1167,16 @@ pub fn image_info(
 ///
 /// Returns [`ImgSeqError`] when the file is one of ours and cannot be read.
 pub fn image_info_headed(
-    path: &Path,
+    source: &Source,
     _apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
     data: &[u8],
 ) -> Result<Option<ImageInfo>> {
-    if !route.map_or_else(
-        || owns(path),
-        |saved| saved == crate::formats::identify::Format::Bmp,
+    let label = source.label_path();
+    if !crate::formats::identify::route_agrees_source(
+        route,
+        crate::formats::identify::Format::Bmp,
+        source,
     ) {
         return Ok(None);
     }
@@ -1189,18 +1192,21 @@ pub fn image_info_headed(
         return Ok(None);
     };
     let header =
-        header(data, 0, file_header).map_err(|error| image_error("identify", path, error))?;
+        header(data, 0, file_header).map_err(|error| image_error("identify", label, error))?;
     // A bare DIB is a claim about a file that has no signature to confirm it, so
     // the raster has to fit as well: a decode that found it short would refuse a
     // file the probe had already promised a frame for.
-    let length = std::fs::metadata(path).map(|data| data.len()).unwrap_or(0);
+    let length = match source {
+        Source::Path(path) => std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        Source::Bytes { data, .. } => data.len() as u64,
+    };
     if !file_header && !raster_fits(&header, length) {
         return Ok(None);
     }
     Ok(Some(ImageInfo {
         route: None,
         subimage: None,
-        path: path.to_path_buf(),
+        source: source.clone(),
         width: header.width,
         height: header.height,
         color_type: header.color_type(),
@@ -1227,30 +1233,31 @@ pub fn image_info_headed(
 /// Returns [`ImgSeqError`] when the file cannot be read or is malformed.
 #[inline(never)]
 pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
-    decode_dib(&info.path, None, info, demand)
+    decode_dib(&info.source, None, info, demand)
 }
 
 /// Decodes a bitmap, or the bare DIB an icon holds.
 ///
 /// `payload` is the DIB when the caller already has one, which is how
 /// [`crate::formats::ico`] hands over an icon's entry; `None` means read the
-/// whole file named by `info.path`.
+/// whole source in `source`.
 ///
 /// # Errors
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read or is malformed.
 pub(crate) fn decode_dib(
-    path: &Path,
+    source: &Source,
     payload: Option<&[u8]>,
     info: &ImageInfo,
     demand: Demand,
 ) -> Result<DecodedImage> {
+    let label = source.label_path();
     let open_started = std::time::Instant::now();
     let owned;
     let data = match payload {
         Some(bytes) => bytes,
         None => {
-            owned = std::fs::read(path).map_err(|error| image_error("open", path, error))?;
+            owned = source.read_all()?;
             &owned
         }
     };
@@ -1260,11 +1267,11 @@ pub(crate) fn decode_dib(
     // an icon payload is always one.
     let file_header = payload.is_none() && !crate::formats::identify::is_bare_dib(data);
     let header =
-        header(data, 0, file_header).map_err(|error| image_error("decode", path, error))?;
+        header(data, 0, file_header).map_err(|error| image_error("decode", label, error))?;
     if (header.width, header.height) != (info.width, info.height) {
         return Err(ImgSeqError::new(format!(
             "image '{}' changed after probing (was {}x{}, now {}x{})",
-            path.display(),
+            label.display(),
             info.width,
             info.height,
             header.width,
@@ -1279,13 +1286,13 @@ pub(crate) fn decode_dib(
             ImageType::Palette | ImageType::Rle4 | ImageType::Rle8
         ) {
         let (palette, indices) =
-            palette_pixels(&header, data).map_err(|error| image_error("decode", path, error))?;
+            palette_pixels(&header, data).map_err(|error| image_error("decode", label, error))?;
         Pixels::Indexed {
             palette,
             indices: indices.into(),
         }
     } else {
-        let buffer = pixels(&header, data).map_err(|error| image_error("decode", path, error))?;
+        let buffer = pixels(&header, data).map_err(|error| image_error("decode", label, error))?;
         Pixels::Interleaved {
             color_type: header.color_type(),
             buffer: buffer.into(),
@@ -1321,7 +1328,7 @@ mod tests {
     #[test]
     fn the_row_sink_reads_the_padded_rows() {
         let path = fixture("bmp-depth24.bmp");
-        let (header, mut reader) = prepare(&path)
+        let (header, mut reader) = prepare(&Source::from_path(&path))
             .expect("the fixture is readable")
             .expect("a 24 bit bitmap is a row sink");
         let (row_bytes, needed) = geometry(&header).expect("the area fits this build");
@@ -1366,7 +1373,7 @@ mod tests {
             ),
         ] {
             let path = fixture(name);
-            let (header, _reader) = prepare(&path)
+            let (header, _reader) = prepare(&Source::from_path(&path))
                 .expect("the fixture is readable")
                 .expect("a core header bitmap is a row sink");
             assert_eq!((header.width, header.height), (width, height), "{name}");

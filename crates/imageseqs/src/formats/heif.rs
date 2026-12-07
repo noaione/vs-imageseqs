@@ -31,18 +31,19 @@
 //! the honest answer for a container this tree cannot read.
 use std::{path::Path, sync::Arc, time::Instant};
 
-use std::{fs::File, io::BufReader};
-
 use crate::layout::{ColorType, Orientation};
 use crate::pixel::ColorFamily;
 use libheif_rs::{
     Chroma, ColorPrimaries, ColorProfile, ColorSpace, HeifContext, ImageHandle, LibHeif,
-    MatrixCoefficients, Plane, RgbChroma, TransferCharacteristics, color_profile_types,
+    MatrixCoefficients, Plane, RgbChroma, StreamReader, TransferCharacteristics,
+    color_profile_types,
 };
 
 use crate::{
     color::{Cicp, UNSPECIFIED},
-    decoder::{DecodeTimings, DecodedImage, Demand, ImageInfo, Pixels, image_error},
+    decoder::{
+        DecodeTimings, DecodedImage, Demand, ImageInfo, InputReader, Pixels, Source, image_error,
+    },
     error::{ImgSeqError, Result},
     pixel::{PixelFormat, Transform, inverse_orientation},
 };
@@ -54,18 +55,19 @@ use crate::{
 /// whose image libheif reports in a shape this probe will not state a format
 /// for. No reader here reads such a file.
 pub fn image_info(
-    path: &Path,
+    source: &Source,
     apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
-    file: &mut BufReader<File>,
+    file: &mut InputReader,
 ) -> Option<ImageInfo> {
-    if !route.map_or_else(
-        || owns(path),
-        |saved| saved == crate::formats::identify::Format::Heif,
+    if !crate::formats::identify::route_agrees_source(
+        route,
+        crate::formats::identify::Format::Heif,
+        source,
     ) {
         return None;
     }
-    describe(path, apply_rotation, file)
+    describe(source, apply_rotation, file)
 }
 
 /// [`image_info`] from an open of its own, which is what a caller that did not
@@ -76,15 +78,17 @@ pub fn image_info_at(
     apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
 ) -> Option<ImageInfo> {
-    let file = File::open(path).ok()?;
-    image_info(path, apply_rotation, route, &mut BufReader::new(file))
+    let source = Source::from_path(path);
+    let mut reader = source.open_reader().ok()?;
+    image_info(&source, apply_rotation, route, &mut reader)
 }
 
 /// [`describe`] from an open of its own, for the same reason.
 #[cfg(test)]
 pub fn describe_at(path: &Path, apply_rotation: bool) -> Option<ImageInfo> {
-    let file = File::open(path).ok()?;
-    describe(path, apply_rotation, &mut BufReader::new(file))
+    let source = Source::from_path(path);
+    let mut reader = source.open_reader().ok()?;
+    describe(&source, apply_rotation, &mut reader)
 }
 
 /// Whether this module owns a file: the container says heif, the name is a hint.
@@ -113,11 +117,12 @@ pub fn owns(path: &Path) -> bool {
 /// Returning `None` means libheif will not open the file either, and the
 /// `image` decoder keeps whatever it makes of it.
 pub fn describe(
-    path: &Path,
+    source: &Source,
     apply_rotation: bool,
-    file: &mut BufReader<File>,
+    file: &mut InputReader,
 ) -> Option<ImageInfo> {
-    let handle = heif_handle(path)?;
+    let context = open_context(source).ok()?;
+    let handle = context.primary_image_handle().ok()?;
     let header = HeifHeader::read(&handle)?;
     // The container's own `irot` and `imir`, which `libheif` applies as it
     // decodes and whose getters the wrapper does not expose; see
@@ -130,7 +135,7 @@ pub fn describe(
     Some(ImageInfo {
         route: None,
         subimage: None,
-        path: path.to_path_buf(),
+        source: source.clone(),
         width: header.width,
         height: header.height,
         color_type: header.color_type,
@@ -161,14 +166,29 @@ pub fn describe(
     })
 }
 
-/// The primary image handle of a heif file, which is `None` for a file
-/// `libheif` will not open.
-fn heif_handle(path: &Path) -> Option<ImageHandle> {
-    let path = path.to_str()?;
-    HeifContext::read_from_file(path)
-        .ok()?
-        .primary_image_handle()
-        .ok()
+/// Opens a [`HeifContext`] backed by either a file path or an in-memory buffer.
+pub(crate) fn open_context(source: &Source) -> Result<HeifContext<'static>> {
+    match source {
+        Source::Path(path) => {
+            if let Some(name) = path.to_str() {
+                return HeifContext::read_from_file(name)
+                    .map_err(|error| image_error("open", path, error));
+            }
+            let mut reader = source.open_reader()?;
+            let len = reader
+                .stream_len()
+                .map_err(|error| image_error("open", path, error))?;
+            HeifContext::read_from_reader(Box::new(StreamReader::new(reader, len)))
+                .map_err(|error| image_error("open", path, error))
+        }
+        Source::Bytes { data, .. } => {
+            let label = source.label_path();
+            let reader = std::io::Cursor::new(Arc::clone(data));
+            let len = data.len() as u64;
+            HeifContext::read_from_reader(Box::new(StreamReader::new(reader, len)))
+                .map_err(|error| image_error("open", label, error))
+        }
+    }
 }
 
 /// What the primary image of a heif container states about itself.
@@ -483,19 +503,13 @@ impl H273Code for MatrixCoefficients {
 /// [`crate::decoder::Demand`].
 #[inline(never)]
 pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
+    let label = info.label_path();
     let open_started = Instant::now();
-    let path = info.path.to_str().ok_or_else(|| {
-        ImgSeqError::new(format!(
-            "image path '{}' is not valid utf-8",
-            info.path.display()
-        ))
-    })?;
-    let context = HeifContext::read_from_file(path)
-        .map_err(|error| image_error("open", &info.path, error))?;
+    let context = open_context(&info.source)?;
     let handle = context.primary_image_handle().map_err(|error| {
         ImgSeqError::new(format!(
             "failed to read the primary image of '{}': {error}",
-            info.path.display()
+            label.display()
         ))
     })?;
     let open = open_started.elapsed();
@@ -504,7 +518,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     if (handle.width(), handle.height()) != (info.width, info.height) {
         return Err(ImgSeqError::new(format!(
             "image '{}' changed after probing (was {}x{}, now {}x{})",
-            info.path.display(),
+            label.display(),
             info.width,
             info.height,
             handle.width(),
@@ -517,7 +531,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     let color_space = color_space_of(info.format).ok_or_else(|| {
         ImgSeqError::new(format!(
             "image '{}' cannot be decoded as {}",
-            info.path.display(),
+            label.display(),
             info.format.name(),
         ))
     })?;
@@ -534,11 +548,11 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     let read_started = Instant::now();
     let image = LibHeif::new()
         .decode(&handle, color_space, None)
-        .map_err(|error| image_error("decode", &info.path, error))?;
+        .map_err(|error| image_error("decode", label, error))?;
     if image.color_space() != Some(color_space) {
         return Err(image_error(
             "decode",
-            &info.path,
+            label,
             format!(
                 "libheif produced {:?}, not {color_space:?}",
                 image.color_space()
@@ -568,7 +582,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         // the file that was probed.
         return Err(ImgSeqError::new(format!(
             "decoded image '{}' has no alpha plane, but it was probed as {}",
-            info.path.display(),
+            info.label_path().display(),
             info.format.name(),
         )));
     }
@@ -647,7 +661,7 @@ fn pack_plane(
     let plane = plane.ok_or_else(|| {
         ImgSeqError::new(format!(
             "decoded image '{}' has no {name} plane",
-            info.path.display()
+            info.label_path().display()
         ))
     })?;
     let width = usize::try_from(info.width)
@@ -677,7 +691,7 @@ fn pack_plane(
     {
         return Err(ImgSeqError::new(format!(
             "{name} plane of image '{}' is {}x{}, too small for the {plane_width}x{plane_height} the frame holds",
-            info.path.display(),
+            info.label_path().display(),
             plane.width,
             plane.height,
         )));
@@ -686,13 +700,13 @@ fn pack_plane(
     if stored != 0 && stored != sample_bytes {
         return Err(ImgSeqError::new(format!(
             "{name} plane of image '{}' stores {stored} bytes per sample, but the probe reported a format of {sample_bytes}",
-            info.path.display(),
+            info.label_path().display(),
         )));
     }
     if row > plane.stride {
         return Err(ImgSeqError::new(format!(
             "{name} plane of image '{}' does not fit its stride of {}",
-            info.path.display(),
+            info.label_path().display(),
             plane.stride,
         )));
     }
@@ -701,7 +715,7 @@ fn pack_plane(
         let source = plane.data.get(start..start + row).ok_or_else(|| {
             ImgSeqError::new(format!(
                 "{name} plane of image '{}' is shorter than its own rows",
-                info.path.display(),
+                info.label_path().display(),
             ))
         })?;
         destination.copy_from_slice(source);
@@ -712,7 +726,6 @@ fn pack_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     use crate::layout::SourceColorType;
 
@@ -730,7 +743,7 @@ mod tests {
         ImageInfo {
             route: None,
             subimage: None,
-            path: PathBuf::from(path),
+            source: Source::from_path(path),
             width,
             height,
             color_type,

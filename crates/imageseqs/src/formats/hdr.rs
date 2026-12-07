@@ -475,7 +475,12 @@ pub fn image_info(
     route: Option<crate::formats::identify::Format>,
 ) -> Result<Option<ImageInfo>> {
     let data = image_head(path).map_err(|error| image_error("open", path, error))?;
-    image_info_headed(path, _apply_rotation, route, &data)
+    image_info_headed(
+        &crate::decoder::Source::from_path(path),
+        _apply_rotation,
+        route,
+        &data,
+    )
 }
 
 /// [`image_info`] from a head the caller has already read.
@@ -488,14 +493,16 @@ pub fn image_info(
 ///
 /// Returns [`ImgSeqError`] when the file is one of ours and cannot be read.
 pub fn image_info_headed(
-    path: &Path,
+    source: &crate::decoder::Source,
     _apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
     data: &[u8],
 ) -> Result<Option<ImageInfo>> {
-    if !route.map_or_else(
-        || owns(path),
-        |saved| saved == crate::formats::identify::Format::Hdr,
+    let label = source.label_path();
+    if !crate::formats::identify::route_agrees_source(
+        route,
+        crate::formats::identify::Format::Hdr,
+        source,
     ) {
         return Ok(None);
     }
@@ -505,11 +512,11 @@ pub fn image_info_headed(
     if !signature.is_some_and(|value| SIGNATURES.contains(&value)) {
         return Ok(None);
     }
-    let header = header(data).map_err(|error| image_error("identify", path, error))?;
+    let header = header(data).map_err(|error| image_error("identify", label, error))?;
     Ok(Some(ImageInfo {
         route: None,
         subimage: None,
-        path: path.to_path_buf(),
+        source: source.clone(),
         width: header.width,
         height: header.height,
         color_type: header.color_type(),
@@ -534,15 +541,16 @@ pub fn image_info_headed(
 /// Returns [`ImgSeqError`] when the file cannot be read or is malformed.
 #[inline(never)]
 pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
+    let label = info.label_path();
     let open_started = std::time::Instant::now();
-    let data = std::fs::read(&info.path).map_err(|error| image_error("open", &info.path, error))?;
+    let data = info.source.read_all()?;
     let open = open_started.elapsed();
 
-    let header = header(&data).map_err(|error| image_error("decode", &info.path, error))?;
+    let header = header(&data).map_err(|error| image_error("decode", label, error))?;
     if (header.width, header.height) != (info.width, info.height) {
         return Err(ImgSeqError::new(format!(
             "image '{}' changed after probing (was {}x{}, now {}x{})",
-            info.path.display(),
+            label.display(),
             info.width,
             info.height,
             header.width,
@@ -551,8 +559,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     }
 
     let read_started = std::time::Instant::now();
-    let planes =
-        raster(&header, &data).map_err(|error| image_error("decode", &info.path, error))?;
+    let planes = raster(&header, &data).map_err(|error| image_error("decode", label, error))?;
     let read = read_started.elapsed();
 
     Ok(DecodedImage {

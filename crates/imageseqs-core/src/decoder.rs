@@ -1,4 +1,6 @@
 use std::{
+    fs::File,
+    io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -51,9 +53,114 @@ impl Demand {
     };
 }
 
+/// Where an image or animation is read from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Source {
+    /// A file on disk.
+    Path(PathBuf),
+    /// An in-memory byte buffer, optionally carrying a path/filename hint for
+    /// extension routing and diagnostics.
+    Bytes {
+        name: Option<PathBuf>,
+        data: Arc<[u8]>,
+    },
+}
+
+impl Source {
+    /// Constructs a path source.
+    #[must_use]
+    pub fn from_path(path: impl Into<PathBuf>) -> Self {
+        Self::Path(path.into())
+    }
+
+    /// Constructs an unnamed in-memory byte source.
+    #[must_use]
+    pub fn from_bytes(data: impl Into<Arc<[u8]>>) -> Self {
+        Self::Bytes {
+            name: None,
+            data: data.into(),
+        }
+    }
+
+    /// Constructs an in-memory byte source carrying a filename hint.
+    #[must_use]
+    pub fn from_bytes_named(name: impl Into<PathBuf>, data: impl Into<Arc<[u8]>>) -> Self {
+        Self::Bytes {
+            name: Some(name.into()),
+            data: data.into(),
+        }
+    }
+
+    /// Underlying path or filename hint, if any.
+    #[must_use]
+    pub fn as_path(&self) -> Option<&Path> {
+        match self {
+            Self::Path(path) => Some(path),
+            Self::Bytes { name, .. } => name.as_deref(),
+        }
+    }
+
+    /// Label used in diagnostics (`<memory>` for unnamed byte sources).
+    #[must_use]
+    pub fn label_path(&self) -> &Path {
+        self.as_path().unwrap_or_else(|| Path::new("<memory>"))
+    }
+
+    /// Returns the borrowed byte slice when this is an in-memory source.
+    #[must_use]
+    pub fn bytes(&self) -> Option<&Arc<[u8]>> {
+        match self {
+            Self::Path(_) => None,
+            Self::Bytes { data, .. } => Some(data),
+        }
+    }
+
+    /// Reads the entire source into a shared byte slice without copying when
+    /// already in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImgSeqError`] when a file source cannot be read.
+    pub fn read_all(&self) -> Result<Arc<[u8]>> {
+        match self {
+            Self::Path(path) => std::fs::read(path)
+                .map(Arc::from)
+                .map_err(|error| image_error("open", path, error)),
+            Self::Bytes { data, .. } => Ok(Arc::clone(data)),
+        }
+    }
+
+    /// Opens a buffered, seekable reader positioned at the start of the source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImgSeqError`] when a file source cannot be opened.
+    pub fn open_reader(&self) -> Result<InputReader> {
+        match self {
+            Self::Path(path) => {
+                let file = File::open(path).map_err(|error| image_error("open", path, error))?;
+                Ok(InputReader::File(BufReader::new(file)))
+            }
+            Self::Bytes { data, .. } => Ok(InputReader::Bytes(Cursor::new(Arc::clone(data)))),
+        }
+    }
+}
+
+impl From<PathBuf> for Source {
+    fn from(path: PathBuf) -> Self {
+        Self::Path(path)
+    }
+}
+
+impl From<&Path> for Source {
+    fn from(path: &Path) -> Self {
+        Self::Path(path.to_path_buf())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ImageInfo {
-    pub path: PathBuf,
+    pub source: Source,
     pub width: u32,
     pub height: u32,
     pub color_type: ColorType,
@@ -89,6 +196,18 @@ pub struct ImageInfo {
 }
 
 impl ImageInfo {
+    /// Underlying path or optional filename hint of the source.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.source.as_path()
+    }
+
+    /// Path label used in error messages (`<memory>` for unnamed byte sources).
+    #[must_use]
+    pub fn label_path(&self) -> &Path {
+        self.source.label_path()
+    }
+
     /// Width this image is handed out as, which is its height for an
     /// orientation that transposes the picture.
     #[must_use]
@@ -524,12 +643,76 @@ pub fn image_head(path: &Path) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// One file, opened once, and the leading bytes read from it at most once.
+/// Buffered, seekable reader backed by either a disk file or shared bytes.
+#[derive(Debug)]
+pub enum InputReader {
+    File(BufReader<File>),
+    Bytes(Cursor<Arc<[u8]>>),
+}
+
+impl InputReader {
+    /// Total byte length of the backing file or in-memory slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if querying file metadata fails.
+    pub fn stream_len(&mut self) -> std::io::Result<u64> {
+        match self {
+            Self::File(reader) => reader.get_ref().metadata().map(|meta| meta.len()),
+            Self::Bytes(cursor) => Ok(cursor.get_ref().len() as u64),
+        }
+    }
+}
+
+impl Read for InputReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::File(reader) => reader.read(buf),
+            Self::Bytes(cursor) => cursor.read(buf),
+        }
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        match self {
+            Self::File(reader) => reader.read_exact(buf),
+            Self::Bytes(cursor) => cursor.read_exact(buf),
+        }
+    }
+}
+
+impl Seek for InputReader {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::File(reader) => reader.seek(pos),
+            Self::Bytes(cursor) => cursor.seek(pos),
+        }
+    }
+}
+
+impl BufRead for InputReader {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        match self {
+            Self::File(reader) => reader.fill_buf(),
+            Self::Bytes(cursor) => cursor.fill_buf(),
+        }
+    }
+
+    fn consume(&mut self, amt: usize) {
+        match self {
+            Self::File(reader) => reader.consume(amt),
+            Self::Bytes(cursor) => cursor.consume(amt),
+        }
+    }
+}
+
+/// One source, opened once, and the leading bytes read from it at most once.
 #[derive(Debug)]
 pub struct Input {
-    path: PathBuf,
-    reader: std::io::BufReader<std::fs::File>,
+    source: Source,
+    reader: InputReader,
     head: Vec<u8>,
+    #[cfg(any(test, feature = "test-counters"))]
+    bytes_head_counted: bool,
 }
 
 impl Input {
@@ -539,37 +722,78 @@ impl Input {
     ///
     /// Returns [`ImgSeqError`] when the file cannot be opened.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = std::fs::File::open(path).map_err(|error| image_error("open", path, error))?;
+        Self::open_source(Source::from_path(path))
+    }
+
+    /// Opens `source` without reading anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImgSeqError`] when a file source cannot be opened.
+    pub fn open_source(source: Source) -> Result<Self> {
+        let reader = source.open_reader()?;
         #[cfg(any(test, feature = "test-counters"))]
-        INPUT_OPENS.with(|count| count.set(count.get() + 1));
+        if matches!(source, Source::Path(_)) {
+            INPUT_OPENS.with(|count| count.set(count.get() + 1));
+        }
         Ok(Self {
-            path: path.to_path_buf(),
-            reader: std::io::BufReader::new(file),
+            source,
+            reader,
             head: Vec::new(),
+            #[cfg(any(test, feature = "test-counters"))]
+            bytes_head_counted: false,
         })
     }
 
-    /// The first `want` bytes of the file, read once through the one open this
+    /// Wraps an in-memory byte slice without any disk I/O.
+    #[must_use]
+    pub fn from_bytes(name: Option<PathBuf>, data: Arc<[u8]>) -> Self {
+        let reader = InputReader::Bytes(Cursor::new(Arc::clone(&data)));
+        Self {
+            source: Source::Bytes { name, data },
+            reader,
+            head: Vec::new(),
+            #[cfg(any(test, feature = "test-counters"))]
+            bytes_head_counted: false,
+        }
+    }
+
+    /// Underlying source descriptor.
+    #[must_use]
+    pub const fn source(&self) -> &Source {
+        &self.source
+    }
+
+    /// The first `want` bytes of the source, read once through the one open this
     /// holds.
     ///
     /// # Errors
     ///
     /// Returns [`ImgSeqError`] when the file cannot be read.
     pub fn head(&mut self, want: usize) -> Result<&[u8]> {
+        if let Source::Bytes { data, .. } = &self.source {
+            let len = want.min(data.len());
+            #[cfg(any(test, feature = "test-counters"))]
+            if !self.bytes_head_counted {
+                HEAD_READS.with(|count| count.set(count.get() + 1));
+                self.bytes_head_counted = true;
+            }
+            return Ok(&data[..len]);
+        }
         if (self.head.len() as u64) < want as u64 {
-            use std::io::{Read, Seek, SeekFrom};
             #[cfg(any(test, feature = "test-counters"))]
             let first = self.head.is_empty();
             let held = self.head.len();
+            let label = self.source.label_path();
             self.reader
                 .seek(SeekFrom::Start(held as u64))
-                .map_err(|error| image_error("open", &self.path, error))?;
+                .map_err(|error| image_error("open", label, error))?;
             let mut more = Vec::new();
             self.reader
                 .by_ref()
                 .take((want - held) as u64)
                 .read_to_end(&mut more)
-                .map_err(|error| image_error("open", &self.path, error))?;
+                .map_err(|error| image_error("open", label, error))?;
             self.head.extend_from_slice(&more);
             #[cfg(any(test, feature = "test-counters"))]
             if first {
@@ -579,16 +803,16 @@ impl Input {
         Ok(&self.head)
     }
 
-    /// The open this holds, rewound to the front of the file.
+    /// The open this holds, rewound to the front of the source.
     ///
     /// # Errors
     ///
-    /// Returns [`ImgSeqError`] when the file cannot be rewound.
-    pub fn reader(&mut self) -> Result<&mut std::io::BufReader<std::fs::File>> {
-        use std::io::{Seek, SeekFrom};
+    /// Returns [`ImgSeqError`] when the source cannot be rewound.
+    pub fn reader(&mut self) -> Result<&mut InputReader> {
+        let label = self.source.label_path();
         self.reader
             .seek(SeekFrom::Start(0))
-            .map_err(|error| image_error("open", &self.path, error))?;
+            .map_err(|error| image_error("open", label, error))?;
         Ok(&mut self.reader)
     }
 }

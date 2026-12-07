@@ -26,7 +26,7 @@
 //! and the exif orientation from the tag in the `APP1` payload the crate hands
 //! over at the TIFF header.
 
-use std::{fs::File, io::BufReader, path::Path, time::Instant};
+use std::{path::Path, time::Instant};
 
 use zune_core::{
     bytestream::ZByteReaderTrait, bytestream::ZCursor, colorspace::ColorSpace,
@@ -108,24 +108,17 @@ fn read_headers<T: ZByteReaderTrait>(stream: T, path: &Path) -> Result<JpegDecod
 /// about a file and has no reason to hold the page in memory to do it. The
 /// stream is what makes that true: the crate stops reading where the pixels
 /// begin.
-fn read_file(path: &Path) -> Result<Vec<u8>> {
-    std::fs::read(path).map_err(|error| image_error("open", path, error))
-}
-
-/// A stream over an open the caller already holds, rewound to the front.
-///
-/// A jpeg's markers start at byte zero, so a reader left anywhere else would
-/// answer about a different file. Nothing reads before the probe hands this over
-/// and `decoder::Input::reader` rewinds first, but the rewind is here because
-/// the header walk is the one thing in this file that cannot survive being moved.
-fn open_stream<'a>(file: &'a mut BufReader<File>, path: &Path) -> Result<&'a mut BufReader<File>> {
+fn open_stream<'a>(
+    file: &'a mut crate::decoder::InputReader,
+    path: &Path,
+) -> Result<&'a mut crate::decoder::InputReader> {
     use std::io::Seek;
     file.rewind()
         .map_err(|error| image_error("open", path, error))?;
-    Ok(&mut *file)
+    Ok(file)
 }
 
-/// Probes `path` without decoding its picture.
+/// Probes `source` without decoding its picture.
 ///
 /// Returns `None` for a file this module does not read, which is what leaves a
 /// path of another extension to whatever format its bytes name.
@@ -135,20 +128,22 @@ fn open_stream<'a>(file: &'a mut BufReader<File>, path: &Path) -> Result<&'a mut
 /// Returns [`ImgSeqError`] when the file cannot be read or is not a jpeg this
 /// decoder can make sense of.
 pub fn image_info(
-    path: &Path,
+    source: &crate::decoder::Source,
     apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
-    file: &mut BufReader<File>,
+    file: &mut crate::decoder::InputReader,
 ) -> Result<Option<ImageInfo>> {
-    if !route.map_or_else(
-        || owns(path),
-        |saved| saved == crate::formats::identify::Format::Jpeg,
+    let label = source.label_path();
+    if !crate::formats::identify::route_agrees_source(
+        route,
+        crate::formats::identify::Format::Jpeg,
+        source,
     ) {
         return Ok(None);
     }
-    let decoder = read_headers(open_stream(file, path)?, path)?;
-    let header = header(&decoder, path)?;
-    Ok(Some(info(path, &header, apply_rotation)))
+    let decoder = read_headers(open_stream(file, label)?, label)?;
+    let header = header(&decoder, label)?;
+    Ok(Some(info(source, &header, apply_rotation)))
 }
 
 /// The layout a jpeg's colour space produces, and the colour space to ask the
@@ -226,11 +221,11 @@ fn too_wide(path: &Path) -> ImgSeqError {
 }
 
 /// The [`ImageInfo`] one probed header describes.
-fn info(path: &Path, header: &Header, apply_rotation: bool) -> ImageInfo {
+fn info(source: &crate::decoder::Source, header: &Header, apply_rotation: bool) -> ImageInfo {
     ImageInfo {
         route: None,
         subimage: None,
-        path: path.to_path_buf(),
+        source: source.clone(),
         width: header.width,
         height: header.height,
         color_type: header.color_type,
@@ -264,12 +259,14 @@ fn info(path: &Path, header: &Header, apply_rotation: bool) -> ImageInfo {
 /// it probed as, or cannot be decoded.
 #[inline(never)]
 pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
+    let label = info.label_path();
     let open_started = Instant::now();
-    let mut decoder = read_headers(ZCursor::new(read_file(&info.path)?), &info.path)?;
+    let raw_bytes = info.source.read_all()?;
+    let mut decoder = read_headers(ZCursor::new(&*raw_bytes), label)?;
     let open = open_started.elapsed();
 
     let metadata_started = Instant::now();
-    let header = header(&decoder, &info.path)?;
+    let header = header(&decoder, label)?;
     if (
         header.width,
         header.height,
@@ -279,7 +276,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     {
         return Err(ImgSeqError::new(format!(
             "image '{}' changed after probing (was {}x{} {:?} {}, now {}x{} {:?} {})",
-            info.path.display(),
+            label.display(),
             info.width,
             info.height,
             info.color_type,
@@ -307,7 +304,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     let size = decoder.output_buffer_size().ok_or_else(|| {
         image_error(
             "decode",
-            &info.path,
+            label,
             "the picture is too large for this platform",
         )
     })?;
@@ -317,7 +314,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     let read_started = Instant::now();
     decoder
         .decode_into(&mut pixels)
-        .map_err(|error| image_error("decode", &info.path, error))?;
+        .map_err(|error| image_error("decode", label, error))?;
     if preserve_cmyk {
         match header.in_colorspace {
             ColorSpace::CMYK => {

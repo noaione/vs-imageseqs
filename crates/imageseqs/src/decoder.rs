@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[allow(unused_imports)]
 pub use imageseqs_core::decoder::*;
@@ -25,7 +28,13 @@ fn format_decoder(info: &ImageInfo, demand: Demand) -> Option<Result<DecodedImag
     // had to agree with `describe` and could not be kept in agreement: a module
     // answering from the name rather than from the bytes probed as one format
     // and decoded as another.
-    let route = info.route.or_else(|| identify::route(&info.path));
+    let route = info.route.or_else(|| match &info.source {
+        Source::Path(path) => identify::route(path),
+        Source::Bytes { name, data } => {
+            let head = &data[..data.len().min(identify::HEAD_BYTES)];
+            identify::route_from_optional_path(head, name.as_deref())
+        }
+    });
     Some(match route {
         Some(Format::Avif) => formats::avif::decode(info, demand),
         Some(Format::Heif) => formats::heif::decode(info, demand),
@@ -111,6 +120,33 @@ pub fn probe_segments(
     SegmentTable::new(segments)
 }
 
+/// Describes what every listed source contributes to the output timeline.
+///
+/// A still contributes one frame; an animated one contributes its displayed
+/// timeline sampled onto `fps`.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when a source cannot be probed or its timeline
+/// cannot be represented.
+pub fn probe_sources(
+    sources: &[Source],
+    fps: Rate,
+    apply_rotation: bool,
+    export_icc_profile: bool,
+) -> Result<SegmentTable> {
+    let mut segments = Vec::with_capacity(sources.len());
+    for source in sources {
+        segments.push(probe_segment_source(
+            source.clone(),
+            fps,
+            apply_rotation,
+            export_icc_profile,
+        )?);
+    }
+    SegmentTable::new(segments)
+}
+
 /// Describes what one listed path contributes.
 ///
 /// # Errors
@@ -123,39 +159,73 @@ pub fn probe_segment(
     apply_rotation: bool,
     export_icc_profile: bool,
 ) -> Result<Segment> {
-    // One open answers the whole probe: which module owns the file, what that
-    // module states about it, and what its container says about a timeline. Which
-    // of them reads the file is still each one's own choice, but it is opened here
-    // once, and the adapters that used to open it again read this instead.
-    let mut input = Input::open(path)?;
-    let Described { mut info, timeline } = describe(path, apply_rotation, &mut input)?;
+    probe_segment_source(
+        Source::from_path(path),
+        fps,
+        apply_rotation,
+        export_icc_profile,
+    )
+}
+
+/// Describes what one in-memory image or animation buffer contributes.
+///
+/// `name` is an optional filename/path hint used only when probing formats
+/// without a reliable leading signature (for example TGA, ICO, CUR, or bare DIB)
+/// and for diagnostics.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when the bytes cannot be probed or their timeline
+/// cannot be represented.
+pub fn probe_segment_bytes(
+    data: impl Into<Arc<[u8]>>,
+    name: Option<&Path>,
+    fps: Rate,
+    apply_rotation: bool,
+    export_icc_profile: bool,
+) -> Result<Segment> {
+    let source = match name {
+        Some(name) => Source::from_bytes_named(name, data),
+        None => Source::from_bytes(data),
+    };
+    probe_segment_source(source, fps, apply_rotation, export_icc_profile)
+}
+
+/// Describes what one listed [`Source`] contributes.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when the source cannot be probed or its timeline
+/// cannot be represented.
+pub fn probe_segment_source(
+    source: Source,
+    fps: Rate,
+    apply_rotation: bool,
+    export_icc_profile: bool,
+) -> Result<Segment> {
+    let mut input = Input::open_source(source)?;
+    let Described { mut info, timeline } = describe(apply_rotation, &mut input)?;
     keep_profile(&mut info, export_icc_profile);
-    // An animated file is described by its own container: the delay of every
-    // picture and how to replay it. Whether a file is one is the container's
-    // answer, and the probe has already asked it: this reads the route the
-    // probe saved rather than the file's name. A format whose
-    // adapter finds no timeline is a still, which is one frame and no decoder
-    // at all.
     let animated = match info.route {
         Some(Format::Png) => {
-            crate::animation::apng::segment_info(path, info.clone(), fps, input.reader()?)?
+            crate::animation::apng::segment_info(info.clone(), fps, input.reader()?)?
         }
         Some(Format::Gif) => {
-            crate::animation::gif::segment_info(path, info.clone(), fps, input.reader()?)?
+            crate::animation::gif::segment_info(info.clone(), fps, input.reader()?)?
         }
         Some(Format::Avif | Format::Heif) => {
-            crate::animation::heif::segment_info(path, info.clone(), fps, input.reader()?)?
+            crate::animation::heif::segment_info(info.clone(), fps, input.reader()?)?
         }
-        // A jpeg xl's scan still reads the whole file when it holds a timeline,
+        // A jpeg xl's scan still reads the whole source when it holds a timeline,
         // and the header the probe read already said whether it does.
         Some(Format::Jxl) => {
-            crate::animation::jxl::segment_info(path, info.clone(), fps, input.reader()?, timeline)?
+            crate::animation::jxl::segment_info(info.clone(), fps, input.reader()?, timeline)?
         }
         // A webp whose bitstream is a still image stays on the still path,
         // which is what hands a lossy file out as its own yuv planes. Only an
         // animated one is claimed here.
         Some(Format::Webp) => {
-            crate::animation::webp::segment_info(path, info.clone(), fps, input.reader()?)?
+            crate::animation::webp::segment_info(info.clone(), fps, input.reader()?)?
         }
         _ => None,
     };
@@ -172,10 +242,45 @@ pub fn probe_segment(
 /// description was made through, because the container walk that follows reads it
 /// too, and a probe that threw the open away would make the adapters reopen.
 pub fn probe(path: &Path, apply_rotation: bool, export_icc_profile: bool) -> Result<ImageInfo> {
-    let mut input = Input::open(path)?;
-    let mut info = describe(path, apply_rotation, &mut input)?.info;
+    probe_source(Source::from_path(path), apply_rotation, export_icc_profile)
+}
+
+/// Describes one [`Source`] without decoding its pixels.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when the source cannot be read or its format is unsupported.
+pub fn probe_source(
+    source: Source,
+    apply_rotation: bool,
+    export_icc_profile: bool,
+) -> Result<ImageInfo> {
+    let mut input = Input::open_source(source)?;
+    let mut info = describe(apply_rotation, &mut input)?.info;
     keep_profile(&mut info, export_icc_profile);
     Ok(info)
+}
+
+/// Describes one in-memory image buffer without decoding its pixels.
+///
+/// `name` is an optional filename/path hint used only when probing formats
+/// without a reliable leading signature (for example TGA, ICO, CUR, or bare DIB)
+/// and for diagnostics.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when the buffer cannot be parsed or its format is unsupported.
+pub fn probe_bytes(
+    data: impl Into<Arc<[u8]>>,
+    name: Option<&Path>,
+    apply_rotation: bool,
+    export_icc_profile: bool,
+) -> Result<ImageInfo> {
+    let source = match name {
+        Some(name) => Source::from_bytes_named(name, data),
+        None => Source::from_bytes(data),
+    };
+    probe_source(source, apply_rotation, export_icc_profile)
 }
 
 /// Keeps an embedded ICC profile only for a caller that asked to export it.
@@ -205,21 +310,13 @@ struct Described {
 /// The route and the module that describes the file read one window out of it,
 /// and a caller that also wants a timeline reads that from the same open; see
 /// [`probe_segment`].
-fn describe(path: &Path, apply_rotation: bool, input: &mut Input) -> Result<Described> {
-    // One read of the head answers which module can describe this file, and it
-    // is the same call the decode makes: see [`identify::route`]. A module that
-    // declines a file its own bytes name -- an openexr whose every layer is deep
-    // or not r,g,b, say -- is then followed by the generic decoder below, which
-    // is what a chain of fifteen `owns` calls did before: with the content
-    // deciding, no other module could have claimed it anyway.
-    // One open answers both questions: the route reads sixteen bytes of it and
-    // the module below reads the window from the same input rather than opening the
-    // file a second time. A module that reads past the window still opens for itself,
-    // and those are listed in the plan as what is left.
+fn describe(apply_rotation: bool, input: &mut Input) -> Result<Described> {
+    let source = input.source().clone();
+    let label = source.label_path();
     let mut timeline = None;
     let route = {
         let head = input.head(crate::formats::identify::HEAD_BYTES)?;
-        identify::route_from(head, path)
+        identify::route_from_optional_path(head, source.as_path())
     };
     // A module that reads the window asks for it here, and the read is the same one
     // the route would have made, so the two questions share it.
@@ -230,20 +327,21 @@ fn describe(path: &Path, apply_rotation: bool, input: &mut Input) -> Result<Desc
         // The two containers whose own reader answers a size without decoding
         // the picture at all.
         Some(Format::Heif) => {
-            formats::heif::image_info(path, apply_rotation, route, input.reader()?)
+            formats::heif::image_info(&source, apply_rotation, route, input.reader()?)
         }
-        Some(Format::Avif) => formats::avif::image_info(path, apply_rotation, input.reader()?),
+        Some(Format::Avif) => formats::avif::image_info(&source, apply_rotation, input.reader()?),
         // A jpeg xl is read here whether or not the `image` crate could reach a
         // decoder for one, which it cannot: it has no jpeg xl format of its own.
         // These two answer with a description rather than with an option: the
         // route above is the check that used to come before the call.
         Some(Format::Jxl) => {
-            let (info, animated) = formats::jxl::image_info(path, apply_rotation, input.reader()?)?;
+            let (info, animated) =
+                formats::jxl::image_info(&source, apply_rotation, input.reader()?)?;
             timeline = Some(animated);
             Some(info)
         }
         Some(Format::Jp2) => Some(formats::jp2::image_info(
-            path,
+            &source,
             apply_rotation,
             input.reader()?,
         )?),
@@ -251,80 +349,80 @@ fn describe(path: &Path, apply_rotation: bool, input: &mut Input) -> Result<Desc
         // bytes, and a farbfeld's header is the same shape and just as cheap.
         Some(Format::Qoi) => {
             let data = window(input)?;
-            formats::qoi::image_info_headed(path, apply_rotation, route, data)?
+            formats::qoi::image_info_headed(&source, apply_rotation, route, data)?
         }
         Some(Format::Farbfeld) => {
             let data = window(input)?;
-            formats::farbfeld::image_info_headed(path, apply_rotation, route, data)?
+            formats::farbfeld::image_info_headed(&source, apply_rotation, route, data)?
         }
         // A bitmap states its depth, its compression and its masks in a header
         // this module reads without touching a sample, and the alpha decision is
         // part of that header rather than of the samples.
         Some(Format::Bmp) => {
             let data = window(input)?;
-            formats::bmp::image_info_headed(path, apply_rotation, route, data)?
+            formats::bmp::image_info_headed(&source, apply_rotation, route, data)?
         }
         // An icon is a directory of payloads, and which one is read is decided
         // by the directory rather than by the frame.
         Some(Format::Ico) => {
-            formats::ico::image_info(path, apply_rotation, route, input.reader()?)?
+            formats::ico::image_info(&source, apply_rotation, route, input.reader()?)?
         }
         // A targa states its layout in an eighteen byte header, and the two
         // direction bits in that header decide where the pixels go rather than
         // an orientation property.
         Some(Format::Tga) => {
             let data = window(input)?;
-            formats::tga::image_info_headed(path, apply_rotation, route, data)?
+            formats::tga::image_info_headed(&source, apply_rotation, route, data)?
         }
         // A surface states its compression in a four character code or in a
         // DXGI format number, and its size has to be a whole number of four by
         // four blocks.
         Some(Format::Dds) => {
             let data = window(input)?;
-            formats::dds::image_info_headed(path, apply_rotation, route, data)?
+            formats::dds::image_info_headed(&source, apply_rotation, route, data)?
         }
         // A netpbm states its magic, its size and its `MAXVAL` in a text
         // preamble, and that preamble is also where a comment is legal.
         Some(Format::Pnm) => {
-            formats::pnm::image_info(path, apply_rotation, route, input.reader()?)?
+            formats::pnm::image_info(&source, apply_rotation, route, input.reader()?)?
         }
         // A tagged format, whose directories this module walks without decoding
         // a sample.
         Some(Format::Tiff) => {
-            formats::tiff::image_info(path, apply_rotation, route, input.reader()?)?
+            formats::tiff::image_info(&source, apply_rotation, route, input.reader()?)?
         }
         // A radiance picture states its layout in a resolution line and its
         // samples as four bytes a pixel.
         Some(Format::Hdr) => {
             let data = window(input)?;
-            formats::hdr::image_info_headed(path, apply_rotation, route, data)?
+            formats::hdr::image_info_headed(&source, apply_rotation, route, data)?
         }
         // An openexr states its layers, their channels and their sample types in
         // its header, and the crate parses that header without decompressing a
         // block.
         Some(Format::Exr) => {
-            formats::exr::image_info(path, apply_rotation, route, input.reader()?)?
+            formats::exr::image_info(&source, apply_rotation, route, input.reader()?)?
         }
         // A png is read here for the same reason a jpeg is, and one thing more:
         // the `cICP` chunk is not something the `image` decoder exposes at all.
         Some(Format::Png) => {
-            formats::png::image_info(path, apply_rotation, route, input.reader()?)?
+            formats::png::image_info(&source, apply_rotation, route, input.reader()?)?
         }
         // A jpeg is read here rather than through the generic decoder, whose
         // reader would parse the file's headers four times for one probe.
         Some(Format::Jpeg) => {
-            formats::jpeg::image_info(path, apply_rotation, route, input.reader()?)?
+            formats::jpeg::image_info(&source, apply_rotation, route, input.reader()?)?
         }
         // A gif is read here: the container states the logical screen and its one
         // frame draws a rectangle onto it, so a still gif has a reader of its own.
         Some(Format::Gif) => {
-            formats::gif::image_info(path, apply_rotation, route, input.reader()?)?
+            formats::gif::image_info(&source, apply_rotation, route, input.reader()?)?
         }
         // A webp is read here too: the container states the canvas, the alpha
         // flag, the orientation and the profile, so describing one no longer
         // costs a decode of the whole picture.
         Some(Format::Webp) => {
-            formats::webp::image_info(path, apply_rotation, route, input.reader()?)?
+            formats::webp::image_info(&source, apply_rotation, route, input.reader()?)?
         }
         // A file no format here names is a file this plugin does not read. It
         // used to be the generic decoder's, which was the last thing `image`
@@ -334,7 +432,7 @@ fn describe(path: &Path, apply_rotation: bool, input: &mut Input) -> Result<Desc
     let mut info = described.ok_or_else(|| {
         ImgSeqError::new(format!(
             "failed to identify image '{}': no reader here knows its format",
-            path.display()
+            label.display()
         ))
     })?;
     // The route is saved on the description so that the timeline decision and
@@ -377,7 +475,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     }
     Err(ImgSeqError::new(format!(
         "failed to decode image '{}': no reader here knows its format",
-        info.path.display()
+        info.label_path().display()
     )))
 }
 
@@ -386,7 +484,10 @@ mod tests {
     use super::{Demand, Pixels, decode, probe, probe_segment};
     use crate::animation::Rate;
     use crate::layout::{ColorType, SourceColorType};
-    use std::path::{Path, PathBuf};
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     fn fixture(name: &str) -> PathBuf {
         crate::fixture(name)
@@ -394,8 +495,10 @@ mod tests {
 
     /// An open of a fixture, for the few tests that hand a reader to a module
     /// directly rather than going through a probe.
-    fn opened(path: &Path) -> std::io::BufReader<std::fs::File> {
-        std::io::BufReader::new(std::fs::File::open(path).expect("the fixture opens"))
+    fn opened(path: &Path) -> crate::decoder::InputReader {
+        crate::decoder::Source::from_path(path)
+            .open_reader()
+            .expect("the fixture opens")
     }
 
     /// A probe reads a file's head once, and the timeline decision reads the
@@ -550,11 +653,11 @@ mod tests {
     /// a change to `reader` would hand it.
     #[test]
     fn a_probe_that_reads_from_the_front_ignores_where_the_reader_was_left() {
-        use std::io::{BufReader, Seek, SeekFrom};
+        use crate::decoder::Source;
+        use std::io::{Seek, SeekFrom};
 
         let moved = |path: &Path| {
-            let file = std::fs::File::open(path).expect("the fixture opens");
-            let mut reader = BufReader::new(file);
+            let mut reader = opened(path);
             reader
                 .seek(SeekFrom::Start(4096))
                 .expect("the reader moves");
@@ -568,9 +671,10 @@ mod tests {
         assert_eq!((screen.0, screen.1), (4, 4));
 
         let ico = fixture("ico-png.ico");
-        let info = crate::formats::ico::image_info(&ico, true, None, &mut moved(&ico))
-            .expect("the icon is described")
-            .expect("the icon is taken over");
+        let info =
+            crate::formats::ico::image_info(&Source::from_path(&ico), true, None, &mut moved(&ico))
+                .expect("the icon is described")
+                .expect("the icon is taken over");
         assert!(
             info.width > 0 && info.height > 0,
             "the size comes from the payload"
@@ -585,6 +689,7 @@ mod tests {
     /// whatever happens to be at that offset rather than the format's own.
     #[test]
     fn a_tiff_or_jpeg_xl_probe_reads_its_header_from_the_front() {
+        use crate::decoder::Source;
         use std::io::{Seek, SeekFrom};
 
         let moved = |path: &Path| {
@@ -596,18 +701,24 @@ mod tests {
         };
 
         let tiff = fixture("tiff-rgb8.tiff");
-        let info = crate::formats::tiff::image_info(&tiff, true, None, &mut moved(&tiff))
-            .expect("the tiff is described")
-            .expect("the tiff is taken over");
+        let info = crate::formats::tiff::image_info(
+            &Source::from_path(&tiff),
+            true,
+            None,
+            &mut moved(&tiff),
+        )
+        .expect("the tiff is described")
+        .expect("the tiff is taken over");
         assert!(
             info.width > 0 && info.height > 0,
             "the tiff size comes from its directory"
         );
 
         let jxl = fixture("alpha-rgba8.jxl");
-        let info = crate::formats::jxl::image_info(&jxl, true, &mut moved(&jxl))
-            .map(|(info, _)| info)
-            .expect("the codestream is described");
+        let info =
+            crate::formats::jxl::image_info(&Source::from_path(&jxl), true, &mut moved(&jxl))
+                .map(|(info, _)| info)
+                .expect("the codestream is described");
         assert!(
             info.width > 0 && info.height > 0,
             "the codestream size is read from its front"
@@ -622,6 +733,7 @@ mod tests {
     /// own box walk, the heif's `irot`/`imir` walk, and the openexr's magic.
     #[test]
     fn a_container_or_magic_read_from_the_front_ignores_where_the_reader_was() {
+        use crate::decoder::Source;
         use std::io::{Seek, SeekFrom};
 
         let moved = |path: &Path| {
@@ -633,16 +745,18 @@ mod tests {
         };
 
         let avif = fixture("avif-yuv420p.avif");
-        let info = crate::formats::avif::image_info(&avif, true, &mut moved(&avif))
-            .expect("the container describes it");
+        let info =
+            crate::formats::avif::image_info(&Source::from_path(&avif), true, &mut moved(&avif))
+                .expect("the container describes it");
         assert!(
             info.width > 0 && info.height > 0,
             "the avif size comes from its boxes"
         );
 
         let heic = fixture("alpha-rgba8.heic");
-        let info = crate::formats::heif::describe(&heic, true, &mut moved(&heic))
-            .expect("libheif describes it");
+        let info =
+            crate::formats::heif::describe(&Source::from_path(&heic), true, &mut moved(&heic))
+                .expect("libheif describes it");
         assert!(
             info.width > 0 && info.height > 0,
             "the heic size comes from libheif"
@@ -653,9 +767,10 @@ mod tests {
         // middle of the file is not one this reader declines, it is one this
         // reader has never seen, and only the second shows up as a missing file
         // in a clip.
-        let info = crate::formats::exr::image_info(&exr, true, None, &mut moved(&exr))
-            .expect("the probe reads the file")
-            .expect("the magic is read from the front, so the probe still knows the format");
+        let info =
+            crate::formats::exr::image_info(&Source::from_path(&exr), true, None, &mut moved(&exr))
+                .expect("the probe reads the file")
+                .expect("the magic is read from the front, so the probe still knows the format");
         assert!(
             info.width > 0 && info.height > 0,
             "the openexr size comes from its header"
@@ -1166,6 +1281,225 @@ mod tests {
                     }
                 }
                 other => panic!("{name}: unexpected pixels variant {other:?}"),
+            }
+        }
+    }
+
+    fn drain_planes(
+        decoded: crate::decoder::DecodedImage,
+        info: &crate::decoder::ImageInfo,
+    ) -> (Vec<Vec<u8>>, Option<Vec<u8>>) {
+        use crate::decoder::{PlaneRows, RowSink};
+        use crate::pixel::write_planar;
+
+        let width = info.output_width() as usize;
+        let height = info.output_height() as usize;
+        let channels = info.format.plane_count();
+        let sample_bytes = info.format.bytes_per_sample();
+        let row_bytes = width * sample_bytes;
+        match decoded.pixels {
+            Pixels::Stream(mut rows) => {
+                let mut colour_planes = vec![vec![0u8; row_bytes * height]; channels];
+                let mut alpha_plane = rows.has_alpha().then(|| vec![0u8; row_bytes * height]);
+                let colour = colour_planes
+                    .iter_mut()
+                    .map(|bytes| PlaneRows {
+                        bytes,
+                        stride: row_bytes,
+                        row_bytes,
+                    })
+                    .collect();
+                let alpha = alpha_plane.as_mut().map(|bytes| {
+                    vec![PlaneRows {
+                        bytes,
+                        stride: row_bytes,
+                        row_bytes,
+                    }]
+                });
+                rows.fill(RowSink { colour, alpha }).expect("stream fills");
+                (colour_planes, alpha_plane)
+            }
+            Pixels::Interleaved { color_type, buffer } => {
+                let mut colour_planes = vec![vec![0u8; row_bytes * height]; channels];
+                let mut targets: Vec<_> = colour_planes
+                    .iter_mut()
+                    .map(|bytes| PlaneRows {
+                        bytes,
+                        stride: row_bytes,
+                        row_bytes,
+                    })
+                    .collect();
+                write_planar(
+                    &mut targets,
+                    info.format,
+                    color_type,
+                    info.width,
+                    info.height,
+                    &buffer,
+                    decoded.transform,
+                )
+                .expect("write_planar");
+                (colour_planes, None)
+            }
+            Pixels::Planar { planes, alpha } => (planes, alpha),
+            Pixels::Strided {
+                planes,
+                buffer,
+                row_stride,
+                plane_stride,
+                ..
+            } => {
+                let mut out = Vec::with_capacity(planes);
+                for plane in 0..planes {
+                    let start = plane * plane_stride;
+                    out.push(
+                        buffer[start..start + row_stride * height]
+                            .chunks(row_stride)
+                            .flat_map(<[u8]>::to_vec)
+                            .collect(),
+                    );
+                }
+                (out, None)
+            }
+            Pixels::Indexed { palette, indices } => {
+                let (ct, expanded) = palette
+                    .expand_interleaved(&indices)
+                    .expect("palette expands");
+                let mut colour_planes = vec![vec![0u8; row_bytes * height]; channels];
+                let mut targets: Vec<_> = colour_planes
+                    .iter_mut()
+                    .map(|bytes| PlaneRows {
+                        bytes,
+                        stride: row_bytes,
+                        row_bytes,
+                    })
+                    .collect();
+                write_planar(
+                    &mut targets,
+                    info.format,
+                    ct,
+                    info.width,
+                    info.height,
+                    &expanded,
+                    decoded.transform,
+                )
+                .expect("write_planar");
+                (colour_planes, None)
+            }
+        }
+    }
+
+    #[test]
+    fn in_memory_bytes_probe_and_decode_matches_disk_across_stills() {
+        let unnamed = [
+            "alpha-rgb8.png",
+            "alpha-rgba8.png",
+            "orientation-6.png",
+            "icc-rgb8.png",
+            "lossy.webp",
+            "avif-yuv420p.avif",
+            "alpha-rgba8.heic",
+            "alpha-rgba8.jxl",
+            "alpha-jp2-palette.jp2",
+            "exr-none.exr",
+            "tiff-rgb8.tiff",
+            "gif-still.gif",
+            "bmp-depth24.bmp",
+            "pnm-p6.ppm",
+            "qoi-rgb8.qoi",
+            "alpha-dds.dds",
+            "hdr-flat.hdr",
+            "alpha-rgba16.ff",
+        ];
+        for name in unnamed {
+            let path = fixture(name);
+            let raw: Arc<[u8]> = std::fs::read(&path).expect("fixture reads").into();
+            let disk_info = probe(&path, true, true).expect("disk probe");
+            let mem_info =
+                super::probe_bytes(Arc::clone(&raw), None, true, true).expect("bytes probe");
+            assert_eq!(
+                (mem_info.width, mem_info.height),
+                (disk_info.width, disk_info.height),
+                "{name}"
+            );
+            assert_eq!(mem_info.color_type, disk_info.color_type, "{name}");
+            assert_eq!(mem_info.format, disk_info.format, "{name}");
+            assert_eq!(mem_info.orientation, disk_info.orientation, "{name}");
+            assert_eq!(
+                mem_info.has_icc_profile, disk_info.has_icc_profile,
+                "{name}"
+            );
+            assert_eq!(mem_info.icc_profile, disk_info.icc_profile, "{name}");
+
+            let disk_dec = decode(&disk_info, Demand::ALL).expect("disk decode");
+            let mem_dec = decode(&mem_info, Demand::ALL).expect("mem decode");
+            assert_eq!(
+                drain_planes(mem_dec, &mem_info),
+                drain_planes(disk_dec, &disk_info),
+                "{name}"
+            );
+        }
+
+        // Formats without unambiguous leading magic work when given a filename hint.
+        for name in ["tga-rgb24.tga", "ico-png.ico"] {
+            let path = fixture(name);
+            let raw: Arc<[u8]> = std::fs::read(&path).expect("fixture reads").into();
+            let disk_info = probe(&path, true, false).expect("disk probe");
+            let mem_info = super::probe_bytes(Arc::clone(&raw), Some(Path::new(name)), true, false)
+                .expect("named bytes probe");
+            assert_eq!(
+                (mem_info.width, mem_info.height),
+                (disk_info.width, disk_info.height),
+                "{name}"
+            );
+            assert_eq!(
+                drain_planes(
+                    decode(&mem_info, Demand::ALL).expect("mem decode"),
+                    &mem_info
+                ),
+                drain_planes(
+                    decode(&disk_info, Demand::ALL).expect("disk decode"),
+                    &disk_info
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn in_memory_bytes_probe_and_decode_matches_disk_across_animations() {
+        for name in [
+            "animation.png",
+            "animation.gif",
+            "animation.webp",
+            "animation.jxl",
+            "animation.avif",
+        ] {
+            let path = fixture(name);
+            let raw: Arc<[u8]> = std::fs::read(&path).expect("fixture reads").into();
+            let disk_seg =
+                probe_segment(&path, Rate::from_fps(24, 1), true, false).expect("disk segment");
+            let mem_seg = super::probe_segment_bytes(
+                Arc::clone(&raw),
+                None,
+                Rate::from_fps(24, 1),
+                true,
+                false,
+            )
+            .expect("mem segment");
+            assert!(mem_seg.animated, "{name}");
+            assert_eq!(mem_seg.frame_count(), disk_seg.frame_count(), "{name}");
+            let mem_dec = mem_seg.decoder().expect("mem decoder");
+            let disk_dec = disk_seg.decoder().expect("disk decoder");
+            for frame in [0, mem_seg.frame_count() - 1] {
+                let p_mem = mem_seg.presentation(frame).expect("mem pres");
+                let p_disk = disk_seg.presentation(frame).expect("disk pres");
+                assert_eq!(p_mem, p_disk, "{name} frame {frame}");
+                assert_eq!(
+                    mem_dec.presentation(p_mem).expect("mem frame").pixels,
+                    disk_dec.presentation(p_disk).expect("disk frame").pixels,
+                    "{name} pres {p_mem}"
+                );
             }
         }
     }

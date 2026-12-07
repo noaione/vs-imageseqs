@@ -28,8 +28,9 @@
 use std::path::Path;
 
 use crate::{
-    decoder::{DecodeTimings, DecodedImage, ImageInfo, Pixels, image_error},
+    decoder::{DecodeTimings, DecodedImage, ImageInfo, Pixels, Source, image_error},
     error::{ImgSeqError, Result},
+    formats::identify,
     layout::{ColorType, Orientation, SourceColorType},
     pixel::{PixelFormat, Transform},
 };
@@ -115,7 +116,7 @@ pub fn image_info(
     route: Option<crate::formats::identify::Format>,
 ) -> Result<Option<ImageInfo>> {
     let data = image_head(path).map_err(|error| image_error("open", path, error))?;
-    image_info_headed(path, _apply_rotation, route, &data)
+    image_info_headed(&Source::from_path(path), _apply_rotation, route, &data)
 }
 
 /// [`image_info`] from a head the caller has already read.
@@ -124,15 +125,13 @@ pub fn image_info(
 ///
 /// Returns [`ImgSeqError`] when the file is one of ours and cannot be read.
 pub fn image_info_headed(
-    path: &Path,
+    source: &Source,
     _apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
     data: &[u8],
 ) -> Result<Option<ImageInfo>> {
-    if !route.map_or_else(
-        || owns(path),
-        |saved| saved == crate::formats::identify::Format::Qoi,
-    ) {
+    let label = source.label_path();
+    if !identify::route_agrees_source(route, crate::formats::identify::Format::Qoi, source) {
         return Ok(None);
     }
     // A file whose magic is not `qoif` is not a qoi however it is named, and
@@ -141,11 +140,11 @@ pub fn image_info_headed(
     if !data.starts_with(b"qoif") {
         return Ok(None);
     }
-    let header = Header::read(data, path)?;
+    let header = Header::read(data, label)?;
     Ok(Some(ImageInfo {
         route: None,
         subimage: None,
-        path: path.to_path_buf(),
+        source: source.clone(),
         width: header.width,
         height: header.height,
         color_type: header.color_type,
@@ -172,15 +171,16 @@ pub fn image_info_headed(
 /// malformed.
 #[inline(never)]
 pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
+    let label = info.label_path();
     let open_started = std::time::Instant::now();
-    let data = std::fs::read(&info.path).map_err(|error| image_error("open", &info.path, error))?;
+    let data = info.source.read_all()?;
     let open = open_started.elapsed();
 
-    let header = Header::read(&data, &info.path)?;
+    let header = Header::read(&data, label)?;
     if (header.width, header.height) != (info.width, info.height) {
         return Err(ImgSeqError::new(format!(
             "image '{}' changed after probing (was {}x{}, now {}x{})",
-            info.path.display(),
+            label.display(),
             info.width,
             info.height,
             header.width,
@@ -190,7 +190,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     if header.color_type != info.color_type {
         return Err(ImgSeqError::new(format!(
             "image '{}' changed after probing (was {:?}, now {:?})",
-            info.path.display(),
+            label.display(),
             info.color_type,
             header.color_type,
         )));
@@ -200,13 +200,12 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     let size = (header.width as usize)
         .checked_mul(header.height as usize)
         .and_then(|pixels| pixels.checked_mul(header.channels()))
-        .ok_or_else(|| ImgSeqError::new(format!("image '{}' is too large", info.path.display())))?;
+        .ok_or_else(|| ImgSeqError::new(format!("image '{}' is too large", label.display())))?;
     let mut pixels = vec![0u8; size];
     let buffer = buffer_started.elapsed();
 
     let read_started = std::time::Instant::now();
-    qoi::decode_to_buf(&mut pixels, &data)
-        .map_err(|error| image_error("decode", &info.path, error))?;
+    qoi::decode_to_buf(&mut pixels, &data).map_err(|error| image_error("decode", label, error))?;
     let read = read_started.elapsed();
 
     Ok(DecodedImage {

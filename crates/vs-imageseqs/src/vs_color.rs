@@ -117,7 +117,7 @@ pub fn set_frame_properties(
     let Some(mut properties) = frame.properties_mut() else {
         return Err(ImgSeqError::new("VapourSynth frame has no property map"));
     };
-    let path = image.path.to_string_lossy();
+    let path = image.label_path().to_string_lossy();
     let file = i64::try_from(indices.file)
         .map_err(|_| ImgSeqError::new("the file index does not fit in an Int property"))?;
     let animation = indices

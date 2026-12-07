@@ -75,9 +75,8 @@
 //! asserts all of them end to end.
 
 use std::{
-    fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    io::{Read, Seek, SeekFrom},
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -92,7 +91,10 @@ use wpd::image::Format as WpdFormat;
 use crate::layout::{ColorType, Orientation, SourceColorType};
 
 use crate::{
-    decoder::{DecodeTimings, DecodedImage, ImageInfo, Pixels, RowSink, RowStream, image_error},
+    decoder::{
+        DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, RowSink, RowStream, Source,
+        image_error,
+    },
     error::{ImgSeqError, Result},
     exif::orientation_of,
     formats::identify,
@@ -139,7 +141,19 @@ pub fn output_format(
     if !has_webp_extension(path) || color_type != ColorType::Rgb8 {
         return None;
     }
-    let header = bitstream_header(path)?;
+    output_format_source(&Source::from_path(path), color_type, width, height)
+}
+
+fn output_format_source(
+    source: &Source,
+    color_type: ColorType,
+    width: u32,
+    height: u32,
+) -> Option<PixelFormat> {
+    if !source.as_path().is_none_or(has_webp_extension) || color_type != ColorType::Rgb8 {
+        return None;
+    }
+    let header = bitstream_header(source)?;
     let planes = !header.lossless && !header.has_alpha;
     (planes && PixelFormat::Yuv420P8.fits(width, height)).then_some(PixelFormat::Yuv420P8)
 }
@@ -166,9 +180,9 @@ fn container_end(riff: &[u8; 12], length: u64) -> Option<u64> {
 /// costs nothing to walk past. Anything this does not understand - an animated
 /// file, whose frames nest their own chunks, or a truncated one - returns
 /// `None`, which leaves the image on the color type the probe reported.
-fn bitstream_header(path: &Path) -> Option<BitstreamHeader> {
-    let mut file = File::open(path).ok()?;
-    let length = file.metadata().ok()?.len();
+fn bitstream_header(source: &Source) -> Option<BitstreamHeader> {
+    let mut file = source.open_reader().ok()?;
+    let length = file.stream_len().ok()?;
     let mut riff = [0; 12];
     file.read_exact(&mut riff).ok()?;
     let end = container_end(&riff, length)?;
@@ -266,11 +280,11 @@ fn payload(file: &mut impl Read, size: u64) -> Option<Vec<u8>> {
 ///
 /// The size is the stored one, so an oriented file reports the size it holds and
 /// hands out the swap through its transform.
-fn probe_header(file: &mut BufReader<File>) -> Option<ProbeHeader> {
+fn probe_header(file: &mut InputReader) -> Option<ProbeHeader> {
     file.rewind().ok()?;
     // The container walk reads from the front whatever the caller left the reader
     // at, because a chunk list that starts in the middle of one is not one.
-    let length = file.get_ref().metadata().ok()?.len();
+    let length = file.stream_len().ok()?;
     let mut riff = [0; 12];
     file.read_exact(&mut riff).ok()?;
     let end = container_end(&riff, length)?;
@@ -357,15 +371,13 @@ fn probe_header(file: &mut BufReader<File>) -> Option<ProbeHeader> {
 ///
 /// Returns [`ImgSeqError`] when the file is one of ours and cannot be read.
 pub fn image_info(
-    path: &Path,
+    source: &Source,
     apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
-    file: &mut BufReader<File>,
+    file: &mut InputReader,
 ) -> Result<Option<ImageInfo>> {
-    if !route.map_or_else(
-        || owns(path),
-        |saved| saved == crate::formats::identify::Format::Webp,
-    ) {
+    let label = source.label_path();
+    if !identify::route_agrees_source(route, crate::formats::identify::Format::Webp, source) {
         return Ok(None);
     }
     let Some(header) = probe_header(file) else {
@@ -384,7 +396,7 @@ pub fn image_info(
     Ok(Some(ImageInfo {
         route: None,
         subimage: None,
-        path: path.to_path_buf(),
+        source: source.clone(),
         width: header.width,
         height: header.height,
         color_type,
@@ -401,12 +413,12 @@ pub fn image_info(
         } else {
             Transform::IDENTITY
         },
-        format: output_format(path, color_type, header.width, header.height)
+        format: output_format_source(source, color_type, header.width, header.height)
             .or_else(|| PixelFormat::from_color_type(color_type))
             .ok_or_else(|| {
                 ImgSeqError::new(format!(
                     "image '{}' has a colour type this plugin has no format for",
-                    path.display()
+                    label.display()
                 ))
             })?,
     }))
@@ -574,10 +586,10 @@ fn decode_into_buffer(
 #[inline(never)]
 pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     let open_started = Instant::now();
-    // The decoder works from memory, so the file is read once here and nothing
+    // The decoder works from memory, so the source is read once here and nothing
     // goes back to the disk. The bytes are handed to the still below rather
     // than dropped, which is what keeps this one read.
-    let data = std::fs::read(&info.path).map_err(|error| image_error("open", &info.path, error))?;
+    let data = info.source.read_all()?;
     let open = open_started.elapsed();
 
     // `wpd`'s simple entry points read one image and refuse a container of
@@ -586,9 +598,15 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     // animation from `probe_segment`, which picks an animation adapter from the
     // file's route, and the timeline is read here rather than by a decoder of
     // its own.
-    if let Some(first) =
-        crate::animation::webp::first_picture(&info.path, &data, info.transform, info.format)?
-    {
+    if let Some(first) = crate::animation::webp::first_picture(
+        &Source::Bytes {
+            name: info.path().map(Path::to_path_buf),
+            data: Arc::clone(&data),
+        },
+        &data,
+        info.transform,
+        info.format,
+    )? {
         return Ok(first);
     }
 
@@ -596,8 +614,8 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     // produces is compared against the probe by `check_picture`, when the frame
     // the caller asked for is filled.
     let still = Still {
-        data: Arc::from(data),
-        path: info.path.clone(),
+        data,
+        source: info.source.clone(),
         width: info.width,
         height: info.height,
         color_type: info.color_type,
@@ -632,7 +650,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
 struct Still {
     /// The file's bytes, borrowed by the decoder [`RowStream::fill`] creates.
     data: Arc<[u8]>,
-    path: PathBuf,
+    source: Source,
     /// The size the probe recorded, which the decoded picture is checked
     /// against.
     width: u32,
@@ -655,7 +673,7 @@ struct Still {
 impl std::fmt::Debug for Still {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Still")
-            .field("path", &self.path)
+            .field("source", &self.source)
             .field("width", &self.width)
             .field("height", &self.height)
             .field("color_type", &self.color_type)
@@ -703,6 +721,7 @@ fn wpd_format(pixel_format: PixelFormat, color_type: ColorType) -> Result<WpdFor
 /// anything that size is allocated rather than after the decode the check below
 /// would catch.
 fn still_decoder(still: &Still) -> Result<WpdDecoder<'_>> {
+    let label = still.source.label_path();
     let mut decoder = WpdDecoder::new();
     decoder
         .set_options(WpdOptions {
@@ -710,15 +729,15 @@ fn still_decoder(still: &Still) -> Result<WpdDecoder<'_>> {
             frame_size_limit: still.width.saturating_mul(still.height),
             ..WpdOptions::default()
         })
-        .map_err(|error| image_error("decode", &still.path, error))?;
+        .map_err(|error| image_error("decode", label, error))?;
     decoder
         .set_format(wpd_format(still.format, still.color_type)?)
-        .map_err(|error| image_error("decode", &still.path, error))?;
+        .map_err(|error| image_error("decode", label, error))?;
     // Borrowed rather than owned: the bytes are already an allocation this
     // operation holds, and wpd would copy them a second time for nothing.
     decoder
         .open_borrowed(&still.data)
-        .map_err(|error| image_error("decode", &still.path, error))?;
+        .map_err(|error| image_error("decode", label, error))?;
     Ok(decoder)
 }
 
@@ -730,12 +749,13 @@ fn still_decoder(still: &Still) -> Result<WpdDecoder<'_>> {
 /// errors rather than a fallback, because the file changed under the plugin or
 /// the two readers of it disagree, and neither is a picture to hand out.
 fn check_picture(picture: &WpdPicture<'_>, still: &Still) -> Result<()> {
+    let label = still.source.label_path();
     if i64::from(picture.width()) != i64::from(still.width)
         || i64::from(picture.height()) != i64::from(still.height)
     {
         return Err(ImgSeqError::new(format!(
             "image '{}' changed after probing (was {}x{}, decoded as {}x{})",
-            still.path.display(),
+            label.display(),
             still.width,
             still.height,
             picture.width(),
@@ -746,7 +766,7 @@ fn check_picture(picture: &WpdPicture<'_>, still: &Still) -> Result<()> {
     if picture.format() != expected {
         return Err(ImgSeqError::new(format!(
             "image '{}' decoded as {:?} rather than the {expected:?} it was asked for",
-            still.path.display(),
+            label.display(),
             picture.format(),
         )));
     }
@@ -759,20 +779,15 @@ impl RowStream for Still {
     }
 
     fn fill(&mut self, mut sink: RowSink<'_>) -> Result<DecodeTimings> {
+        let label = self.source.label_path();
         let read_started = Instant::now();
         let mut decoder = still_decoder(self)?;
         let picture = decoder
             .next_frame()
-            .map_err(|error| image_error("decode", &self.path, error))?
-            .ok_or_else(|| image_error("decode", &self.path, "the bitstream holds no picture"))?;
+            .map_err(|error| image_error("decode", label, error))?
+            .ok_or_else(|| image_error("decode", label, "the bitstream holds no picture"))?;
         check_picture(&picture, self)?;
-        write_rows(
-            &picture,
-            self.color_type,
-            self.format,
-            &mut sink,
-            &self.path,
-        )?;
+        write_rows(&picture, self.color_type, self.format, &mut sink, label)?;
         Ok(DecodeTimings {
             open: self.open,
             // The container walk is the probe's, so a webp has no metadata
@@ -790,7 +805,7 @@ impl RowStream for Still {
             // The bytes are shared rather than copied: a duplicate is another
             // reader of the same file, not another file.
             data: Arc::clone(&self.data),
-            path: self.path.clone(),
+            source: self.source.clone(),
             width: self.width,
             height: self.height,
             color_type: self.color_type,
@@ -908,12 +923,13 @@ impl Still {
         let buffers = self.allocate()?;
         let buffer = buffer_started.elapsed();
 
+        let label = self.source.label_path();
         let read_started = Instant::now();
         let mut decoder = still_decoder(self)?;
         let picture = decoder
             .next_frame()
-            .map_err(|error| image_error("decode", &self.path, error))?
-            .ok_or_else(|| image_error("decode", &self.path, "the bitstream holds no picture"))?;
+            .map_err(|error| image_error("decode", label, error))?
+            .ok_or_else(|| image_error("decode", label, "the bitstream holds no picture"))?;
         check_picture(&picture, self)?;
         let pixels = buffers.scatter(&picture, self)?;
         let read = read_started.elapsed();
@@ -957,7 +973,7 @@ impl Still {
         let channels = channels_of(self.color_type).ok_or_else(|| {
             ImgSeqError::new(format!(
                 "image '{}' was probed as {:?}, which is not a webp layout",
-                self.path.display(),
+                self.source.label_path().display(),
                 self.color_type,
             ))
         })?;
@@ -1058,7 +1074,7 @@ mod tests {
         ImageInfo {
             route: None,
             subimage: None,
-            path: path.to_path_buf(),
+            source: Source::from_path(path),
             width,
             height,
             color_type,
@@ -1106,8 +1122,8 @@ mod tests {
     /// The container walk through an open of its own, which is what a probe does
     /// with the reader it already holds.
     fn header_at(path: &Path) -> Option<ProbeHeader> {
-        let file = File::open(path).ok()?;
-        probe_header(&mut BufReader::new(file))
+        let mut reader = Source::from_path(path).open_reader().ok()?;
+        probe_header(&mut reader)
     }
 
     /// The walk reads from the front of the open it is handed, not from wherever
@@ -1119,8 +1135,9 @@ mod tests {
     #[test]
     fn the_container_walk_starts_at_the_front_of_the_open_it_is_given() {
         let (path, _) = lossy_fixture();
-        let file = File::open(&path).expect("the fixture opens");
-        let mut reader = BufReader::new(file);
+        let mut reader = Source::from_path(&path)
+            .open_reader()
+            .expect("the fixture opens");
         reader.seek(SeekFrom::Start(32)).expect("the reader moves");
         let header = probe_header(&mut reader).expect("the container to describe");
         assert!(
@@ -1447,7 +1464,11 @@ mod tests {
                 lossless,
                 has_alpha,
             });
-            assert_eq!(bitstream_header(&path), expected, "{name}");
+            assert_eq!(
+                bitstream_header(&Source::from_path(&path)),
+                expected,
+                "{name}"
+            );
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -1457,7 +1478,7 @@ mod tests {
         let full = riff(&[(b"VP8 ", vec![0; 8])]);
         for length in 0..=full.len() {
             let path = write_temp("coding-truncated.webp", &full[..length]);
-            let header = bitstream_header(&path);
+            let header = bitstream_header(&Source::from_path(&path));
             if length == full.len() {
                 assert!(header.is_some());
             } else {
@@ -1793,10 +1814,14 @@ mod tests {
         assert_eq!(decoded.format, PixelFormat::Rgb8);
         // The same picture the timeline hands a segment, which is the one the
         // `image` reader handed back for a file like this.
-        let expected =
-            crate::animation::webp::first_picture(&path, &bytes, probed.transform, probed.format)
-                .expect("the container to be readable")
-                .expect("an animated container to be found");
+        let expected = crate::animation::webp::first_picture(
+            &Source::from_path(&path),
+            &bytes,
+            probed.transform,
+            probed.format,
+        )
+        .expect("the container to be readable")
+        .expect("an animated container to be found");
         assert_eq!(decoded.pixels, expected.pixels);
         let _ = std::fs::remove_file(&path);
     }

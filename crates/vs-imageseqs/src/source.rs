@@ -366,7 +366,7 @@ fn clip_frame(
             format_args!(
                 "frame {} '{}' ({}): timeline={}/{} presentation={} frame_in_segment={} fetch={} decode={} (open={} metadata={} buffer={} read={}) format={} allocate={} convert={} properties={} total={}",
                 n,
-                image.path.display(),
+                image.label_path().display(),
                 clip.name(),
                 resolved.segment.rate.num,
                 resolved.segment.rate.den,
@@ -539,11 +539,11 @@ fn validate_segments(segments: SegmentTable, mismatch: bool) -> Result<SegmentTa
                 let (first_width, first_height) = first.output_size();
                 return Err(ImgSeqError::new(format!(
                     "frame {index} ('{}') has {}x{} {}, expected frame 0 ('{}') to be {}x{} {}",
-                    segment.info.path.display(),
+                    segment.info.label_path().display(),
                     width,
                     height,
                     segment.info.format.name(),
-                    first.info.path.display(),
+                    first.info.label_path().display(),
                     first_width,
                     first_height,
                     first.info.format.name(),

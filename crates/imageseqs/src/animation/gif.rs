@@ -30,17 +30,16 @@
 //! [`AnimationSource`] keeps a window of decoded pictures and a later frame must
 //! not rewrite one of them.
 
-use std::{
-    fs::File,
-    io::{BufReader, Seek},
-    path::{Path, PathBuf},
-};
+use std::{io::Seek, path::Path};
 
 // Fully qualified: this module is itself named `gif`.
 use ::gif::{ColorOutput, DecodeOptions, DisposalMethod};
 
 use crate::{
-    decoder::{DecodeTimings, DecodedImage, Pixels, image_error},
+    decoder::{
+        DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, Source as ImageSource,
+        image_error,
+    },
     error::{ImgSeqError, Result},
     layout::ColorType,
     pixel::PixelFormat,
@@ -67,7 +66,7 @@ struct Timing {
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read or its stream is
 /// malformed.
-fn timings(file: &mut BufReader<File>, path: &Path) -> Result<Vec<Timing>> {
+fn timings(file: &mut InputReader, path: &Path) -> Result<Vec<Timing>> {
     let mut options = DecodeOptions::new();
     options.set_color_output(ColorOutput::RGBA);
     // The whole point of this pass: the frame graph is walked, the LZW streams
@@ -99,12 +98,12 @@ fn timings(file: &mut BufReader<File>, path: &Path) -> Result<Vec<Timing>> {
 ///
 /// Returns [`ImgSeqError`] when the file is animated but cannot be read.
 pub fn segment_info(
-    path: &Path,
-    info: crate::decoder::ImageInfo,
+    info: ImageInfo,
     fps: Rate,
-    file: &mut BufReader<File>,
+    file: &mut InputReader,
 ) -> Result<Option<SegmentInfo>> {
-    let frames = timings(file, path)?;
+    let label = info.label_path();
+    let frames = timings(file, label)?;
     // A still gif is declined here, before anything is held, which is what keeps
     // a plain gif on the path it always took. One frame is one picture however
     // long it says it is displayed.
@@ -123,13 +122,13 @@ pub fn segment_info(
             duration: Some(duration),
         });
         timestamp = timestamp.checked_add(duration).ok_or_else(|| {
-            ImgSeqError::new(format!("the timeline of '{}' overflows", path.display()))
+            ImgSeqError::new(format!("the timeline of '{}' overflows", label.display()))
         })?;
     }
 
     let source = std::sync::Arc::new(AnimationSource::new(
-        path.to_path_buf(),
-        Box::new(Source::new(path, info.transform, info.format)?),
+        info.source.clone(),
+        Box::new(Source::new(&info.source, info.transform, info.format)?),
     ));
     Ok(Some(SegmentInfo {
         info,
@@ -150,7 +149,7 @@ pub fn segment_info(
 /// # Errors
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read or is not a gif.
-pub fn screen(file: &mut BufReader<File>, path: &Path) -> Result<(u32, u32, Option<Vec<u8>>)> {
+pub fn screen(file: &mut InputReader, path: &Path) -> Result<(u32, u32, Option<Vec<u8>>)> {
     // The logical screen is at the front of the file, so the walk starts there
     // whatever the caller left the reader at.
     file.rewind()
@@ -181,11 +180,11 @@ pub fn screen(file: &mut BufReader<File>, path: &Path) -> Result<(u32, u32, Opti
 /// Returns [`ImgSeqError`] when the file cannot be read, is malformed, or holds no
 /// frame at all.
 pub fn still(
-    path: &Path,
+    image_source: &ImageSource,
     transform: crate::pixel::Transform,
     format: PixelFormat,
 ) -> Result<DecodedImage> {
-    let mut source = Source::new(path, transform, format)?;
+    let mut source = Source::new(image_source, transform, format)?;
     // Which read is right is the file's to decide and not the caller's: the
     // header that answers it is the one already open, so this peeks rather than
     // paying a second pass over the metadata.
@@ -208,7 +207,7 @@ pub fn still(
     let Some(frame) = first else {
         return Err(ImgSeqError::new(format!(
             "image '{}' holds no picture",
-            path.display()
+            image_source.label_path().display()
         )));
     };
     let buffer = source.canvas.place(&frame);
@@ -474,27 +473,31 @@ fn blend_row_forced(dispose: DisposalMethod, composed: &mut [u8], undisposed: &m
 
 /// One pass over the file, which is what a source keeps per request.
 struct Source {
-    path: PathBuf,
+    image_source: ImageSource,
     transform: crate::pixel::Transform,
     format: PixelFormat,
     width: u32,
     height: u32,
     canvas: Canvas,
-    decoder: ::gif::Decoder<BufReader<File>>,
+    decoder: ::gif::Decoder<InputReader>,
     /// How many presentations this pass has produced.
     next: usize,
 }
 
 impl Source {
-    fn new(path: &Path, transform: crate::pixel::Transform, format: PixelFormat) -> Result<Self> {
-        let decoder = open(path)?;
+    fn new(
+        image_source: &ImageSource,
+        transform: crate::pixel::Transform,
+        format: PixelFormat,
+    ) -> Result<Self> {
+        let decoder = open(image_source)?;
         // The canvas is the file's logical screen, which is what every frame is
         // drawn onto. A frame is clipped to it rather than allowed to grow it: a
         // file that draws outside its own screen is malformed, and a release
         // build must not read past a buffer.
         let (width, height) = (u32::from(decoder.width()), u32::from(decoder.height()));
         Ok(Self {
-            path: path.to_path_buf(),
+            image_source: image_source.clone(),
             transform,
             format,
             width,
@@ -507,7 +510,7 @@ impl Source {
 
     /// Opens a pass at the beginning of the file.
     fn restart(&mut self) -> Result<()> {
-        self.decoder = open(&self.path)?;
+        self.decoder = open(&self.image_source)?;
         let (width, height) = (self.width, self.height);
         self.canvas = Canvas::new(width, height);
         self.next = 0;
@@ -519,7 +522,7 @@ impl Source {
         let frame = self
             .decoder
             .read_next_frame()
-            .map_err(|error| image_error("decode", &self.path, error))?;
+            .map_err(|error| image_error("decode", self.image_source.label_path(), error))?;
         let Some(frame) = frame else {
             return Ok(None);
         };
@@ -545,7 +548,7 @@ impl Source {
             let Some(frame) = self.next_subframe()? else {
                 return Err(ImgSeqError::new(format!(
                     "animated image '{}' holds no presentation {index}",
-                    self.path.display()
+                    self.image_source.label_path().display()
                 )));
             };
             self.next += 1;
@@ -569,9 +572,9 @@ impl Source {
 }
 
 /// Opens the file and reads its logical screen.
-fn open(path: &Path) -> Result<::gif::Decoder<BufReader<File>>> {
-    let file = File::open(path).map_err(|error| image_error("open", path, error))?;
-    open_with(BufReader::new(file), path)
+fn open(source: &ImageSource) -> Result<::gif::Decoder<InputReader>> {
+    let reader = source.open_reader()?;
+    open_with(reader, source.label_path())
 }
 
 /// The same decoder over an open the caller already holds, which is what the

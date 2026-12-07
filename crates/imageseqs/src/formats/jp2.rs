@@ -18,8 +18,7 @@
 //! is alpha is refused rather than guessed at.
 
 use std::{
-    fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -30,7 +29,9 @@ use hayro_jpeg2000::{ComponentData, DecodeSettings, DecoderContext, Image};
 
 use crate::{
     color::{Cicp, UNSPECIFIED},
-    decoder::{DecodeTimings, DecodedImage, Demand, ImageInfo, Pixels, image_error},
+    decoder::{
+        DecodeTimings, DecodedImage, Demand, ImageInfo, InputReader, Pixels, Source, image_error,
+    },
     error::{ImgSeqError, Result},
     pixel::{Palette as IndexedPalette, PaletteFormat, PixelFormat, Transform},
 };
@@ -120,17 +121,18 @@ struct SizHeader {
 
 /// Probe one JPEG 2000 image without asking OpenJPEG to decode its pixels.
 pub fn image_info(
-    path: &Path,
+    source: &Source,
     _apply_rotation: bool,
-    file: &mut BufReader<File>,
+    file: &mut InputReader,
 ) -> Result<ImageInfo> {
-    let header = read_description(file, path)?;
-    let (color_type, format) = output_format(&header, path)?;
+    let label = source.label_path();
+    let header = read_description(file, label)?;
+    let (color_type, format) = output_format(&header, label)?;
 
     Ok(ImageInfo {
         route: None,
         subimage: None,
-        path: path.to_path_buf(),
+        source: source.clone(),
         width: header.width,
         height: header.height,
         color_type,
@@ -149,27 +151,28 @@ pub fn image_info(
 /// through a probe has.
 #[cfg(test)]
 pub fn image_info_at(path: &Path, apply_rotation: bool) -> Result<ImageInfo> {
-    let file = File::open(path).map_err(|error| image_error("open", path, error))?;
-    image_info(path, apply_rotation, &mut BufReader::new(file))
+    let source = Source::from_path(path);
+    let mut reader = source.open_reader()?;
+    image_info(&source, apply_rotation, &mut reader)
 }
 
 /// Decode a JPEG 2000 image into an interleaved buffer or its coded yuv planes.
 #[inline(never)]
 pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
+    let label = info.label_path();
     let open_started = Instant::now();
-    let mut data =
-        std::fs::read(&info.path).map_err(|error| image_error("open", &info.path, error))?;
+    let mut data = info.source.read_all()?.to_vec();
     let open = open_started.elapsed();
 
     let metadata_started = Instant::now();
-    let header = parse_header(&data, &info.path)?;
-    let (color_type, format) = output_format(&header, &info.path)?;
+    let header = parse_header(&data, label)?;
+    let (color_type, format) = output_format(&header, label)?;
     if (header.width, header.height, color_type, format)
         != (info.width, info.height, info.color_type, info.format)
     {
         return Err(ImgSeqError::new(format!(
             "image '{}' changed after probing (was {}x{} {:?} {}, now {}x{} {:?} {})",
-            info.path.display(),
+            label.display(),
             info.width,
             info.height,
             info.color_type,
@@ -191,7 +194,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     // needs no conversion: no box moves and the probe has already read the
     // original value.
     if header.color == EnumeratedColor::Sycc {
-        patch_colr_srgb(&mut data, &info.path)?;
+        patch_colr_srgb(&mut data, label)?;
     }
     // A `cdef` channel of type 2 is a colour whose alpha is already folded in.
     // This reader hands the samples out as they are and does not unpremultiply
@@ -199,7 +202,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     // ordinary opacity one; without that it drops the box, and a page this
     // reader calls r,g,b and alpha would be read as four colour components.
     if header.channels.is_some() {
-        normalize_cdef(&mut data, &info.path)?;
+        normalize_cdef(&mut data, label)?;
     }
     let settings = DecodeSettings {
         // A palette page is expanded here from the codestream's own indices, so
@@ -209,38 +212,38 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         ..DecodeSettings::default()
     };
     let image =
-        Image::new(&data, &settings).map_err(|error| image_error("decode", &info.path, error))?;
+        Image::new(&data, &settings).map_err(|error| image_error("decode", label, error))?;
     if (image.width(), image.height()) != (header.width, header.height) {
         return Err(image_error(
             "decode",
-            &info.path,
+            label,
             "the decoder returned dimensions different from the header",
         ));
     }
     let mut context = DecoderContext::default();
     let decoded = image
         .decode(&mut context)
-        .map_err(|error| image_error("decode", &info.path, error))?;
+        .map_err(|error| image_error("decode", label, error))?;
     let components = decoded.components();
-    check_decoded_header(components, &header, &info.path)?;
+    check_decoded_header(components, &header, label)?;
     if header.palette.is_none() && image.has_alpha() != color_type.has_alpha() {
         return Err(image_error(
             "decode",
-            &info.path,
+            label,
             "the decoder disagreed with the header about the alpha component",
         ));
     }
     let pixels = if let Some(palette) = &header.palette {
         if demand.preserve_palette && palette.values.len() / usize::from(palette.components) <= 256
         {
-            palette_indexed(components, &header, palette, &info.path)?
+            palette_indexed(components, &header, palette, label)?
         } else {
-            palette_buffer(components, &header, palette, &info.path)?
+            palette_buffer(components, &header, palette, label)?
         }
     } else if format.color_family() == crate::pixel::ColorFamily::Yuv {
-        decode_yuv(components, &header, format, &info.path)?
+        decode_yuv(components, &header, format, label)?
     } else {
-        decode_interleaved(&decoded, &header, color_type, &info.path)?
+        decode_interleaved(&decoded, &header, color_type, label)?
     };
     let read = read_started.elapsed();
 
@@ -1107,7 +1110,7 @@ fn parse_header(data: &[u8], path: &Path) -> Result<Header> {
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read or its header cannot be
 /// described.
-fn read_description(file: &mut BufReader<File>, path: &Path) -> Result<Header> {
+fn read_description(file: &mut InputReader, path: &Path) -> Result<Header> {
     let length = file
         .seek(SeekFrom::End(0))
         .map_err(|error| image_error("open", path, error))?;

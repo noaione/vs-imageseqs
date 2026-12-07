@@ -23,16 +23,12 @@
 //! the file and replays the samples before it. Only the last presentation is
 //! held, which is what bounds memory independently of a sequence's length.
 
-use std::{
-    fs::File,
-    io::BufReader,
-    path::{Path, PathBuf},
-};
+use std::path::Path;
 
 use libheif_rs::{ColorSpace, HeifContext, Plane, Track};
 
 use crate::{
-    decoder::{DecodeTimings, DecodedImage, Pixels, image_error},
+    decoder::{DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, Source, image_error},
     error::{ImgSeqError, Result},
 };
 
@@ -49,22 +45,22 @@ use super::{AnimationDecoder, AnimationSource, Presentation, Rate, SegmentInfo};
 /// Returns [`ImgSeqError`] when the file is a sequence whose timeline or coded
 /// size cannot be read.
 pub fn segment_info(
-    path: &Path,
-    info: crate::decoder::ImageInfo,
+    info: ImageInfo,
     fps: Rate,
-    file: &mut BufReader<File>,
+    file: &mut InputReader,
 ) -> Result<Option<SegmentInfo>> {
-    let Some(sequence) = super::sequence::read(file, path)? else {
+    let label = info.label_path();
+    let Some(sequence) = super::sequence::read(file, label)? else {
         return Ok(None);
     };
     if sequence.timing.samples() < 2 {
         return Ok(None);
     }
-    let presentations = presentations(&sequence.timing, path)?;
-    let geometry = Geometry::of(&sequence, path)?;
+    let presentations = presentations(&sequence.timing, label)?;
+    let geometry = Geometry::of(&sequence, label)?;
     let source = std::sync::Arc::new(AnimationSource::new(
-        path.to_path_buf(),
-        Box::new(HeifSource::new(path, geometry, info.format)?),
+        info.source.clone(),
+        Box::new(HeifSource::new(info.source.clone(), geometry, info.format)?),
     ));
     Ok(Some(SegmentInfo {
         info,
@@ -218,31 +214,25 @@ struct Pass {
 unsafe impl Send for Pass {}
 
 impl Pass {
-    fn open(path: &Path) -> Result<Self> {
-        let name = path.to_str().ok_or_else(|| {
-            ImgSeqError::new(format!(
-                "image path '{}' is not valid utf-8",
-                path.display()
-            ))
-        })?;
-        let context =
-            HeifContext::read_from_file(name).map_err(|error| image_error("open", path, error))?;
+    fn open(source: &Source) -> Result<Self> {
+        let label = source.label_path();
+        let context = crate::formats::heif::open_context(source)?;
         if !context.has_sequence() {
             return Err(ImgSeqError::new(format!(
                 "image '{}' holds no sequence to replay",
-                path.display()
+                label.display()
             )));
         }
         let id = visual_track(&context).ok_or_else(|| {
             ImgSeqError::new(format!(
                 "the sequence in '{}' holds no picture track",
-                path.display()
+                label.display()
             ))
         })?;
         let track = context.track(id).ok_or_else(|| {
             ImgSeqError::new(format!(
                 "the sequence in '{}' holds no track {id}",
-                path.display()
+                label.display()
             ))
         })?;
         Ok(Self {
@@ -288,7 +278,7 @@ fn visual_track(context: &HeifContext<'_>) -> Option<u32> {
 
 /// A sequence being replayed, one presentation at a time.
 struct HeifSource {
-    path: PathBuf,
+    source: Source,
     geometry: Geometry,
     format: crate::pixel::PixelFormat,
     /// The pass in progress, built on the first presentation and rebuilt after
@@ -299,9 +289,9 @@ struct HeifSource {
 }
 
 impl HeifSource {
-    fn new(path: &Path, geometry: Geometry, format: crate::pixel::PixelFormat) -> Result<Self> {
+    fn new(source: Source, geometry: Geometry, format: crate::pixel::PixelFormat) -> Result<Self> {
         Ok(Self {
-            path: path.to_path_buf(),
+            source,
             geometry,
             format,
             pass: None,
@@ -319,7 +309,7 @@ impl HeifSource {
         crate::formats::heif::color_space_of(self.format).ok_or_else(|| {
             ImgSeqError::new(format!(
                 "image '{}' cannot be decoded as {}",
-                self.path.display(),
+                self.source.label_path().display(),
                 self.format.name()
             ))
         })
@@ -328,18 +318,19 @@ impl HeifSource {
     /// Decodes the next coded sample and turns it into a presentation.
     fn presentation(&mut self) -> Result<DecodedImage> {
         if self.pass.is_none() {
-            self.pass = Some(Pass::open(&self.path)?);
+            self.pass = Some(Pass::open(&self.source)?);
         }
+        let label = self.source.label_path();
         // The request is read before the pass is borrowed, because the pass is
         // held mutably while it decodes.
         let color_space = self.request()?;
         let pass = self.pass.as_mut().expect("the pass was just opened");
-        let image = pass.next(&self.path, color_space)?;
+        let image = pass.next(label, color_space)?;
         let coded = (image.width(), image.height());
         if coded != self.geometry.coded {
             return Err(ImgSeqError::new(format!(
                 "the sequence in '{}' changed its coded size (was {}x{}, now {}x{})",
-                self.path.display(),
+                label.display(),
                 self.geometry.coded.0,
                 self.geometry.coded.1,
                 coded.0,
@@ -358,6 +349,7 @@ impl HeifSource {
     /// ones. The aperture is applied per plane, which is what makes the crop a
     /// view of the presentation rather than of the coded picture.
     fn build(&self, image: &libheif_rs::Image) -> Result<DecodedImage> {
+        let label = self.source.label_path();
         let (width, height) = self.geometry.output();
         let format = self.format;
         let planes = image.planes();
@@ -370,14 +362,14 @@ impl HeifSource {
                 // one per channel, in the order the frame holds them.
                 for plane in [planes.r.as_ref(), planes.g.as_ref(), planes.b.as_ref()] {
                     let plane = plane.ok_or_else(|| {
-                        image_error("decode", &self.path, "the sample holds no rgb plane")
+                        image_error("decode", label, "the sample holds no rgb plane")
                     })?;
                     out.push(crop_plane(plane, self.geometry, width, height, 0, 0)?);
                 }
             }
             family => {
                 let luma = planes.y.as_ref().ok_or_else(|| {
-                    image_error("decode", &self.path, "the sample holds no colour plane")
+                    image_error("decode", label, "the sample holds no colour plane")
                 })?;
                 out.push(crop_plane(luma, self.geometry, width, height, 0, 0)?);
                 if !matches!(family, crate::pixel::ColorFamily::Gray) {
@@ -391,7 +383,7 @@ impl HeifSource {
                     // rather than rounded.
                     for plane in [planes.cb.as_ref(), planes.cr.as_ref()] {
                         let plane = plane.ok_or_else(|| {
-                            image_error("decode", &self.path, "the sample holds no chroma plane")
+                            image_error("decode", label, "the sample holds no chroma plane")
                         })?;
                         out.push(crop_chroma(
                             plane,
@@ -400,7 +392,7 @@ impl HeifSource {
                             chroma_height,
                             sub_w,
                             sub_h,
-                            &self.path,
+                            label,
                         )?);
                     }
                 }

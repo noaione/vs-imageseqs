@@ -29,8 +29,7 @@
 //! black, is not reconstructed here.
 
 use std::{
-    fs::File,
-    io::{BufReader, Read, Seek},
+    io::{Read, Seek},
     path::Path,
 };
 
@@ -40,7 +39,7 @@ use exr::{
 };
 
 use crate::{
-    decoder::{DecodeTimings, DecodedImage, ImageInfo, Pixels, image_error},
+    decoder::{DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, Source, image_error},
     error::{ImgSeqError, Result},
     layout::{ColorType, Orientation, SourceColorType},
     pixel::{PixelFormat, Transform},
@@ -135,7 +134,7 @@ pub fn owns(path: &Path) -> bool {
 /// A file too short to hold the four bytes is not one either, so it is declined
 /// rather than refused at this step: the magic is what decides whether this
 /// module owns a `.exr`, and the extension only decides whether it is asked.
-fn is_exr(file: &mut BufReader<File>, path: &Path) -> Result<bool> {
+fn is_exr(file: &mut InputReader, path: &Path) -> Result<bool> {
     // The magic is the first bytes of the file, so this reads from the front
     // whatever the caller left the reader at.
     file.rewind()
@@ -212,11 +211,13 @@ fn frame_size(width: usize, height: usize) -> Result<(u32, u32)> {
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read or its header cannot be
 /// parsed.
-fn header(file: &mut BufReader<File>, path: &Path) -> Result<Option<Header>> {
+fn header(file: &mut InputReader, path: &Path) -> Result<Option<Header>> {
     if !is_exr(file, path)? {
         return Ok(None);
     }
-    let metadata = MetaData::read_from_file(path, false)
+    file.rewind()
+        .map_err(|error| image_error("identify", path, error))?;
+    let metadata = MetaData::read_from_buffered(&mut *file, false)
         .map_err(|error| image_error("identify", path, error))?;
     let Some((layer, kind)) = metadata
         .headers
@@ -242,24 +243,26 @@ fn header(file: &mut BufReader<File>, path: &Path) -> Result<Option<Header>> {
 ///
 /// Returns [`ImgSeqError`] when the file is one of ours and cannot be read.
 pub fn image_info(
-    path: &Path,
+    source: &Source,
     _apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
-    file: &mut BufReader<File>,
+    file: &mut InputReader,
 ) -> Result<Option<ImageInfo>> {
-    if !route.map_or_else(
-        || owns(path),
-        |saved| saved == crate::formats::identify::Format::Exr,
+    let label = source.label_path();
+    if !crate::formats::identify::route_agrees_source(
+        route,
+        crate::formats::identify::Format::Exr,
+        source,
     ) {
         return Ok(None);
     }
-    let Some(header) = header(file, path)? else {
+    let Some(header) = header(file, label)? else {
         return Ok(None);
     };
     Ok(Some(ImageInfo {
         route: None,
         subimage: None,
-        path: path.to_path_buf(),
+        source: source.clone(),
         width: header.width,
         height: header.height,
         color_type: header.color_type(),
@@ -285,8 +288,9 @@ pub fn image_info_at(
     apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
 ) -> Result<Option<ImageInfo>> {
-    let file = File::open(path).map_err(|error| image_error("open", path, error))?;
-    image_info(path, apply_rotation, route, &mut BufReader::new(file))
+    let source = Source::from_path(path);
+    let mut reader = source.open_reader()?;
+    image_info(&source, apply_rotation, route, &mut reader)
 }
 
 /// Writes one pixel's channels into the plane-per-channel buffer.
@@ -414,11 +418,11 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
                 )
                 .first_valid_layer()
                 .all_attributes()
-                .from_file(&info.path)
-                .map_err(|error| image_error("decode", &info.path, error))?;
+                .from_buffered(info.source.open_reader()?)
+                .map_err(|error| image_error("decode", info.label_path(), error))?;
             let layer = image.layer_data;
             let (width, height) = frame_size(layer.size.width(), layer.size.height())
-                .map_err(|error| image_error("decode", &info.path, error))?;
+                .map_err(|error| image_error("decode", info.label_path(), error))?;
             (
                 layer.channel_data.pixels,
                 width,
@@ -443,11 +447,11 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
                 )
                 .first_valid_layer()
                 .all_attributes()
-                .from_file(&info.path)
-                .map_err(|error| image_error("decode", &info.path, error))?;
+                .from_buffered(info.source.open_reader()?)
+                .map_err(|error| image_error("decode", info.label_path(), error))?;
             let layer = image.layer_data;
             let (width, height) = frame_size(layer.size.width(), layer.size.height())
-                .map_err(|error| image_error("decode", &info.path, error))?;
+                .map_err(|error| image_error("decode", info.label_path(), error))?;
             (
                 layer.channel_data.pixels,
                 width,
@@ -461,7 +465,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     if (width, height) != (info.width, info.height) {
         return Err(ImgSeqError::new(format!(
             "image '{}' changed after probing (was {}x{}, now {width}x{height})",
-            info.path.display(),
+            info.label_path().display(),
             info.width,
             info.height,
         )));
@@ -469,7 +473,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     if has_alpha != alpha {
         return Err(ImgSeqError::new(format!(
             "image '{}' changed after probing: its alpha channel is {}",
-            info.path.display(),
+            info.label_path().display(),
             if alpha { "gone" } else { "there" },
         )));
     }
@@ -797,14 +801,12 @@ mod tests {
                 .expect("a png is not ours")
                 .is_none()
         );
+        let mut png_reader = Source::from_path(fixture("cicp-rgb8.png"))
+            .open_reader()
+            .expect("the fixture opens");
         assert!(
-            !is_exr(
-                &mut BufReader::new(
-                    File::open(fixture("cicp-rgb8.png")).expect("the fixture opens")
-                ),
-                &fixture("cicp-rgb8.png")
-            )
-            .expect("the png's first bytes are read"),
+            !is_exr(&mut png_reader, &fixture("cicp-rgb8.png"))
+                .expect("the png's first bytes are read"),
             "a png does not start with the openexr magic"
         );
     }

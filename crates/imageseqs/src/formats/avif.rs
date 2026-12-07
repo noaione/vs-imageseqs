@@ -22,8 +22,7 @@
 //! to agree about what the container says.
 
 use std::{
-    fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     ops::Range,
     path::Path,
     sync::Arc,
@@ -35,7 +34,9 @@ use dav1d::{PixelLayout, PlanarImageComponent};
 
 use crate::{
     color::{Cicp, UNSPECIFIED},
-    decoder::{DecodeTimings, DecodedImage, Demand, ImageInfo, Pixels, image_error},
+    decoder::{
+        DecodeTimings, DecodedImage, Demand, ImageInfo, InputReader, Pixels, Source, image_error,
+    },
     error::{ImgSeqError, Result},
     layout::{ColorType, Orientation},
     pixel::{PixelFormat, Transform},
@@ -59,8 +60,9 @@ const ALPHA_AUX_TYPES: [&[u8]; 2] = [
 /// through a probe has.
 #[cfg(test)]
 pub fn image_info_at(path: &Path, apply_rotation: bool) -> Option<ImageInfo> {
-    let file = File::open(path).ok()?;
-    image_info(path, apply_rotation, &mut BufReader::new(file))
+    let source = Source::from_path(path);
+    let mut reader = source.open_reader().ok()?;
+    image_info(&source, apply_rotation, &mut reader)
 }
 
 /// What the container of an avif states about its image, when this module can
@@ -72,14 +74,14 @@ pub fn image_info_at(path: &Path, apply_rotation: bool) -> Option<ImageInfo> {
 /// decoded here, and its format correction is read from the same boxes by
 /// [`output_format`].
 pub fn image_info(
-    path: &Path,
+    source: &Source,
     apply_rotation: bool,
-    file: &mut BufReader<File>,
+    file: &mut InputReader,
 ) -> Option<ImageInfo> {
     // The container walk starts at the front of the file, whatever the caller
     // left the reader at.
     file.rewind().ok()?;
-    let file_len = file_length(file.get_ref()).ok()?;
+    let file_len = file_length(file).ok()?;
     let boxes = leading_boxes(&mut *file)?;
     if !has_avif_brand(&boxes) {
         return None;
@@ -98,7 +100,7 @@ pub fn image_info(
     // hands out. [`handles`] reads the same walk, so the probe and the decode
     // cannot disagree about which library owns the file.
     if !meta.native_eligible() {
-        return super::heif::describe(path, apply_rotation, &mut *file);
+        return super::heif::describe(source, apply_rotation, &mut *file);
     }
     // A grid's own properties hold no coding record: what the picture is made of
     // is the tiles' `av1C`, and how big it is comes from the item's payload. Its
@@ -110,7 +112,7 @@ pub fn image_info(
         let mut tiled = match meta.tiled(&descriptor) {
             Some(tiled) => tiled,
             // A grid this reader will not join is `libheif`'s, which joins any.
-            None => return super::heif::describe(path, apply_rotation, &mut *file),
+            None => return super::heif::describe(source, apply_rotation, &mut *file),
         };
         let grid = meta.primary_properties()?;
         tiled.header.orientation = orientation_of(&grid);
@@ -161,7 +163,7 @@ pub fn image_info(
     // is where the path had always been; see
     // `docs/improvements/05-monochrome-heif.md`.
     if header.monochrome {
-        return super::heif::describe(path, apply_rotation, &mut *file);
+        return super::heif::describe(source, apply_rotation, &mut *file);
     }
 
     // The samples are yuv when the container states a matrix the frame
@@ -182,13 +184,13 @@ pub fn image_info(
         .and_then(|_| yuv_format(header.chroma, header.depth))
         .filter(|format| format.fits(width, height))
     else {
-        return super::heif::describe(path, apply_rotation, &mut *file);
+        return super::heif::describe(source, apply_rotation, &mut *file);
     };
     let color_type = header.colour_color_type(has_alpha);
     Some(ImageInfo {
         route: None,
         subimage: None,
-        path: path.to_path_buf(),
+        source: source.clone(),
         width,
         height,
         color_type,
@@ -213,18 +215,18 @@ pub fn image_info(
 /// [`crate::formats::avif::decode`]'s own checks are about the picture.
 #[inline(never)]
 pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
+    let label = info.label_path();
     let open_started = Instant::now();
-    let mut file =
-        File::open(&info.path).map_err(|error| image_error("open", &info.path, error))?;
+    let mut file = info.source.open_reader()?;
     let file_len =
-        file_length(&file).map_err(|error| image_error("read the boxes of", &info.path, error))?;
+        file_length(&mut file).map_err(|error| image_error("read the boxes of", label, error))?;
     let boxes = leading_boxes(&mut file)
-        .ok_or_else(|| image_error("read the boxes of", &info.path, "no leading boxes"))?;
+        .ok_or_else(|| image_error("read the boxes of", label, "no leading boxes"))?;
     let open = open_started.elapsed();
 
     let metadata_started = Instant::now();
     let meta = Meta::read(&boxes, file_len)
-        .ok_or_else(|| image_error("read the boxes of", &info.path, "malformed item boxes"))?;
+        .ok_or_else(|| image_error("read the boxes of", label, "malformed item boxes"))?;
     // Three containers are not this reader's decode, and the walk above is what
     // tells them apart. [`handles`] claims every `.avif`, so this is where a
     // file is handed to the library that really reads it -- once, from the walk
@@ -242,11 +244,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     // this reader cannot read is not libheif's either: there is no picture here
     // and no reader in this tree that knows the file.
     if !has_avif_brand(&boxes) {
-        return Err(image_error(
-            "decode",
-            &info.path,
-            "the container is not an avif",
-        ));
+        return Err(image_error("decode", label, "the container is not an avif"));
     }
     // An avif whose samples are not yuv is libheif's: an r,g,b one has no
     // planar format to be handed out as, and a monochrome one is a single
@@ -260,7 +258,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     // to be one this reader joins, which is the same call the probe made.
     let tiled = if meta.is_grid() {
         let descriptor = read_ranges(&mut file, file_len as u64, &meta.primary_ranges(8)?)
-            .map_err(|error| image_error("read", &info.path, error))?;
+            .map_err(|error| image_error("read", label, error))?;
         match meta.tiled(&descriptor) {
             Some(tiled) => Some(tiled),
             // A grid this reader will not join is `libheif`'s, and the probe
@@ -281,11 +279,11 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
             let header = AvifHeader::read(&meta.primary_properties().ok_or_else(|| {
                 image_error(
                     "read the boxes of",
-                    &info.path,
+                    label,
                     "no properties for the primary item",
                 )
             })?)
-            .ok_or_else(|| image_error("read the boxes of", &info.path, "no coding record"))?;
+            .ok_or_else(|| image_error("read the boxes of", label, "no coding record"))?;
             (header.width, header.height, header.chroma, header.depth)
         }
     };
@@ -300,7 +298,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     {
         return Err(ImgSeqError::new(format!(
             "image '{}' changed after probing (was {}x{} {}, now {width}x{height} {:?})",
-            info.path.display(),
+            label.display(),
             info.width,
             info.height,
             info.format.name(),
@@ -312,21 +310,17 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         file_len as u64,
         &meta.primary_ranges(usize::MAX)?,
     )
-    .map_err(|error| image_error("read", &info.path, error))?;
+    .map_err(|error| image_error("read", label, error))?;
     let expects_alpha = crate::pixel::alpha_channel(info.color_type).is_some() && demand.alpha;
     let alpha_coded = if expects_alpha {
         Some(
             meta.alpha_ranges(usize::MAX)?
                 .ok_or_else(|| {
-                    image_error(
-                        "read the alpha item of",
-                        &info.path,
-                        "the container holds none",
-                    )
+                    image_error("read the alpha item of", label, "the container holds none")
                 })
                 .and_then(|ranges| {
                     read_ranges(&mut file, file_len as u64, &ranges)
-                        .map_err(|error| image_error("read", &info.path, error))
+                        .map_err(|error| image_error("read", label, error))
                 })?,
         )
     } else {
@@ -387,7 +381,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         {
             return Err(image_error(
                 "decode the alpha item of",
-                &info.path,
+                info.label_path(),
                 "it is not the depth of the image it belongs to",
             ));
         }
@@ -423,11 +417,12 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
 /// of the item is the file saying it has no picture. `n_threads` is left at its
 /// default, so the tile threads that decode one page in parallel are unchanged.
 fn decode_item(coded: &[u8], info: &ImageInfo) -> Result<dav1d::Picture> {
+    let label = info.label_path();
     let mut settings = dav1d::Settings::new();
     settings.set_max_frame_delay(1);
-    let mut decoder = dav1d::Decoder::with_settings(&settings)
-        .map_err(|error| decode_error(&info.path, error))?;
-    take_picture(&mut decoder, coded, &info.path)
+    let mut decoder =
+        dav1d::Decoder::with_settings(&settings).map_err(|error| decode_error(label, error))?;
+    take_picture(&mut decoder, coded, label)
 }
 
 /// Whether the decoder has taken all of the input it was given.
@@ -547,7 +542,7 @@ fn check_picture(picture: &dav1d::Picture, info: &ImageInfo, planes: usize) -> R
     if !ok {
         return Err(ImgSeqError::new(format!(
             "image '{}' is not the {} its container describes (coded as {layout:?} {depth:?} bit {}x{})",
-            info.path.display(),
+            info.label_path().display(),
             info.format.name(),
             picture.width(),
             picture.height(),
@@ -564,12 +559,13 @@ fn check_picture(picture: &dav1d::Picture, info: &ImageInfo, planes: usize) -> R
 /// whole number of tiles is written.
 fn join_tiles(
     meta: &Meta,
-    file: &mut File,
+    file: &mut InputReader,
     file_len: usize,
     tiled: &Tiled,
     info: &ImageInfo,
     planes: &mut [Vec<u8>],
 ) -> Result<()> {
+    let label = info.label_path();
     let columns = tiled.grid.columns.max(1);
     let tile_width = usize::try_from(tiled.header.width)
         .map_err(|_| ImgSeqError::new("a tile is wider than an address"))?;
@@ -582,7 +578,7 @@ fn join_tiles(
     let sample = info.format.bytes_per_sample();
     for (index, item) in meta.tiles.iter().enumerate() {
         let coded = read_ranges(file, file_len as u64, &meta.tile_ranges(*item, usize::MAX)?)
-            .map_err(|error| image_error("read", &info.path, error))?;
+            .map_err(|error| image_error("read", label, error))?;
         let picture = decode_item(&coded, info)?;
         check_tile(&picture, tiled, info, index)?;
         let (column, row) = (index % columns, index / columns);
@@ -612,14 +608,18 @@ fn join_tiles(
                 let from = y * stride;
                 let to = ((top + y) * plane_width + left) * sample;
                 let source = data.as_ref().get(from..from + row_bytes).ok_or_else(|| {
-                    image_error("decode", &info.path, "a tile is shorter than its own rows")
+                    image_error(
+                        "decode",
+                        info.label_path(),
+                        "a tile is shorter than its own rows",
+                    )
                 })?;
                 target
                     .get_mut(to..to + row_bytes)
                     .ok_or_else(|| {
                         image_error(
                             "decode",
-                            &info.path,
+                            info.label_path(),
                             "a plane is smaller than its own tiles",
                         )
                     })?
@@ -644,7 +644,7 @@ fn check_tile(
     if !ok {
         return Err(ImgSeqError::new(format!(
             "tile {index} of image '{}' is not the {} the grid describes (coded as {:?} {depth:?} bit {}x{})",
-            info.path.display(),
+            info.label_path().display(),
             info.format.name(),
             picture.pixel_layout(),
             picture.width(),
@@ -743,7 +743,7 @@ fn copy_rows(
     if stride < row {
         return Err(ImgSeqError::new(format!(
             "the decoded {name} plane of '{}' has a stride of {stride} bytes, less than the {row} the frame needs",
-            info.path.display(),
+            info.label_path().display(),
         )));
     }
     for (index, destination) in target.chunks_exact_mut(row).enumerate() {
@@ -751,7 +751,7 @@ fn copy_rows(
         let source = data.get(start..start + row).ok_or_else(|| {
             ImgSeqError::new(format!(
                 "the decoded {name} plane of '{}' is shorter than its own rows",
-                info.path.display(),
+                info.label_path().display(),
             ))
         })?;
         destination.copy_from_slice(source);
@@ -893,11 +893,11 @@ fn orientation_of(properties: &[Property<'_>]) -> Orientation {
 /// applies a container's `irot` and `imir` as it decodes but the `libheif-rs`
 /// wrapper exposes no getter for them, so the plugin cannot otherwise tell what
 /// it has been handed.
-pub(crate) fn container_orientation(file: &mut BufReader<File>) -> Option<Orientation> {
+pub(crate) fn container_orientation(file: &mut InputReader) -> Option<Orientation> {
     // The `irot` and `imir` items are among the leading boxes, so this reads the
     // same prefix the probe above reads, out of the same open.
     file.rewind().ok()?;
-    let file_len = file_length(file.get_ref()).ok()?;
+    let file_len = file_length(file).ok()?;
     let boxes = leading_boxes(&mut *file)?;
     let meta = Meta::read(&boxes, file_len)?;
     Some(orientation_of(&meta.primary_properties()?))
@@ -1911,8 +1911,8 @@ fn leading_boxes(reader: &mut impl Read) -> Option<Vec<u8>> {
 }
 
 /// Length of an open file, which is what an extent of an item is bounded by.
-fn file_length(file: &File) -> std::io::Result<usize> {
-    usize::try_from(file.metadata()?.len()).map_err(|_| {
+fn file_length(file: &mut InputReader) -> std::io::Result<usize> {
+    usize::try_from(file.stream_len()?).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "the file is larger than this platform can address",
@@ -1987,7 +1987,6 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::io::Cursor;
-    use std::path::PathBuf;
 
     use crate::layout::SourceColorType;
 
@@ -1997,7 +1996,7 @@ mod tests {
         ImageInfo {
             route: None,
             subimage: None,
-            path: PathBuf::from(path),
+            source: Source::from_path(path),
             width: 64,
             height: 48,
             color_type,
@@ -2674,8 +2673,10 @@ mod tests {
     #[test]
     fn a_range_past_the_end_of_a_file_is_not_allocated() {
         let path = &crate::fixture("avif-yuv420p.avif");
-        let mut file = File::open(path).expect("the fixture opens");
-        let length = file_length(&file).expect("the fixture has a length");
+        let mut file = Source::from_path(path)
+            .open_reader()
+            .expect("the fixture opens");
+        let length = file_length(&mut file).expect("the fixture has a length");
         let error = read_range(&mut file, length as u64, 0..usize::MAX)
             .expect_err("the range is past the end");
         assert!(
@@ -3200,8 +3201,10 @@ mod tests {
 
     /// The coded payload of an avif fixture, as the decoder is handed it.
     fn fixture_payload(path: &Path) -> Vec<u8> {
-        let mut file = File::open(path).expect("the fixture opens");
-        let file_len = file_length(&file).expect("the fixture has a length");
+        let mut file = Source::from_path(path)
+            .open_reader()
+            .expect("the fixture opens");
+        let file_len = file_length(&mut file).expect("the fixture has a length");
         let boxes = leading_boxes(&mut file).expect("the boxes are read");
         let meta = Meta::read(&boxes, file_len).expect("the item boxes are walked");
         read_ranges(

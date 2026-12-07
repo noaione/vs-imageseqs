@@ -726,7 +726,7 @@ mod tests {
         ImageInfo {
             route: None,
             subimage: None,
-            path: PathBuf::from("synthetic"),
+            source: imageseqs_core::decoder::Source::from_path("synthetic"),
             width,
             height,
             color_type,
@@ -887,7 +887,7 @@ mod tests {
         let temp = std::env::temp_dir().join("imgseqs-prefetch-retry.pgm");
         let _ = std::fs::remove_file(&temp);
         let mut info = decoder::probe(&source, true, false).expect("the fixture probes");
-        info.path = temp.clone();
+        info.source = imageseqs_core::decoder::Source::from_path(&temp);
 
         let prefetcher = Prefetcher::new(Decode::of(vec![info].into()), 0, None);
         assert!(

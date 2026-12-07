@@ -353,9 +353,17 @@ pub fn route(path: &Path) -> Option<Format> {
 /// confirms the bytes are one, because a bare DIB has no signature to do it.
 #[must_use]
 pub fn route_from(head: &[u8], path: &Path) -> Option<Format> {
+    route_from_optional_path(head, Some(path))
+}
+
+/// [`route`] for a caller that has already read leading bytes and may or may
+/// not have a file name/path hint.
+#[must_use]
+pub fn route_from_optional_path(head: &[u8], path: Option<&Path>) -> Option<Format> {
     if let Some(identified) = identify(head) {
         return Some(identified);
     }
+    let path = path?;
     let named = from_extension(path)?;
     // A bare DIB is the third family plan 34 names, and the only one whose name
     // is a claim a probe has to confirm: it has no `BM` file header, so there is
@@ -365,6 +373,32 @@ pub fn route_from(head: &[u8], path: &Path) -> Option<Format> {
         return None;
     }
     Some(named)
+}
+
+/// Whether `format` owns an in-memory buffer with an optional filename hint.
+#[must_use]
+pub fn owns_bytes(format: Format, name: Option<&Path>, data: &[u8]) -> bool {
+    let head = &data[..data.len().min(HEAD_BYTES)];
+    route_from_optional_path(head, name) == Some(format)
+}
+
+/// Whether `format` owns a [`crate::decoder::Source`] whose route a probe may
+/// have already settled.
+#[must_use]
+pub fn route_agrees_source(
+    route: Option<Format>,
+    format: Format,
+    source: &crate::decoder::Source,
+) -> bool {
+    match route {
+        Some(saved) => saved == format,
+        None => match source {
+            crate::decoder::Source::Path(path) => owns(format, path),
+            crate::decoder::Source::Bytes { name, data } => {
+                owns_bytes(format, name.as_deref(), data)
+            }
+        },
+    }
 }
 
 /// Whether a format owns a file: the content decides, the extension is the hint.

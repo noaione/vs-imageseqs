@@ -26,11 +26,15 @@
 //! The provenance is [27](../../../docs/improvements/27-direct-still-decoders.md)'s
 //! row, which decided this one would be written here.
 
-use std::{fs::File, io::Read, path::Path};
+use std::{io::Read, path::Path};
 
 use crate::{
-    decoder::{DecodeTimings, DecodedImage, ImageInfo, Pixels, RowSink, RowStream, image_error},
+    decoder::{
+        DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, RowSink, RowStream, Source,
+        image_error,
+    },
     error::{ImgSeqError, Result},
+    formats::identify,
     layout::{ColorType, Orientation, SourceColorType},
     pixel::{PixelFormat, Transform},
 };
@@ -94,7 +98,7 @@ pub fn image_info(
     route: Option<crate::formats::identify::Format>,
 ) -> Result<Option<ImageInfo>> {
     let data = image_head(path).map_err(|error| image_error("open", path, error))?;
-    image_info_headed(path, _apply_rotation, route, &data)
+    image_info_headed(&Source::from_path(path), _apply_rotation, route, &data)
 }
 
 /// [`image_info`] from a head the caller has already read.
@@ -103,27 +107,29 @@ pub fn image_info(
 ///
 /// Returns [`ImgSeqError`] when the file is one of ours and cannot be read.
 pub fn image_info_headed(
-    path: &Path,
+    source: &Source,
     _apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
     data: &[u8],
 ) -> Result<Option<ImageInfo>> {
-    if !route.map_or_else(
-        || owns(path),
-        |saved| saved == crate::formats::identify::Format::Farbfeld,
-    ) {
+    let label = source.label_path();
+    if !identify::route_agrees_source(route, crate::formats::identify::Format::Farbfeld, source) {
         return Ok(None);
     }
     let Some((width, height)) = dimensions(data) else {
         return Ok(None);
     };
     if width == 0 || height == 0 {
-        return Err(image_error("identify", path, "the header states no pixels"));
+        return Err(image_error(
+            "identify",
+            label,
+            "the header states no pixels",
+        ));
     }
     Ok(Some(ImageInfo {
         route: None,
         subimage: None,
-        path: path.to_path_buf(),
+        source: source.clone(),
         width,
         height,
         // Every farbfeld is four channels of sixteen bits. The format has no
@@ -149,46 +155,47 @@ struct Header {
     height: u32,
 }
 
-/// Opens `path`, checks it against its own header and leaves the reader on the
+/// Opens `source`, checks it against its own header and leaves the reader on the
 /// first byte of the raster.
 ///
 /// Every farbfeld is eligible: the format has one spelling, one depth and no
 /// compression, so there is nothing a buffered fallback would still be needed
 /// for. The header is read again here rather than trusted, because a stream that
-/// opens the file at fill time has to answer the same questions a probe did.
+/// opens the source at fill time has to answer the same questions a probe did.
 ///
 /// # Errors
 ///
-/// Returns [`ImgSeqError`] when the file cannot be read, is not a farbfeld, or
+/// Returns [`ImgSeqError`] when the source cannot be read, is not a farbfeld, or
 /// is too short to hold the pixels its header states.
-fn prepare(path: &Path) -> Result<(Header, File)> {
-    let mut file = File::open(path).map_err(|error| image_error("open", path, error))?;
+fn prepare(source: &Source) -> Result<(Header, InputReader)> {
+    let label = source.label_path();
+    let mut reader = source.open_reader()?;
     let mut head = [0u8; HEADER];
-    file.read_exact(&mut head)
-        .map_err(|error| image_error("open", path, error))?;
+    reader
+        .read_exact(&mut head)
+        .map_err(|error| image_error("open", label, error))?;
     let (width, height) =
-        dimensions(&head).ok_or_else(|| image_error("decode", path, "not a farbfeld"))?;
+        dimensions(&head).ok_or_else(|| image_error("decode", label, "not a farbfeld"))?;
     if width == 0 || height == 0 {
-        return Err(image_error("decode", path, "the header states no pixels"));
+        return Err(image_error("decode", label, "the header states no pixels"));
     }
     // The header is a claim about a length, and the claim is what has to hold
     // before a row is read into a frame.
     let expected = pixel_bytes(width, height)?;
-    let held = file
-        .metadata()
-        .map_err(|error| image_error("open", path, error))?
-        .len();
+    let held = reader
+        .stream_len()
+        .map_err(|error| image_error("open", label, error))?;
     if held < HEADER as u64 + expected as u64 {
         return Err(image_error(
             "decode",
-            path,
+            label,
             format!(
                 "the file holds {} bytes of pixels where the header states {expected}",
                 held.saturating_sub(HEADER as u64)
             ),
         ));
     }
-    Ok((Header { width, height }, file))
+    Ok((Header { width, height }, reader))
 }
 
 /// A raster this reader walks a row at a time.
@@ -200,21 +207,21 @@ fn prepare(path: &Path) -> Result<(Header, File)> {
 /// once as the native words the frame is written from.
 #[derive(Debug)]
 pub struct Rows {
-    path: std::path::PathBuf,
+    source: Source,
     /// What the header states, kept so a read does not parse it again.
     header: Option<Header>,
     /// The reader positioned at the first byte of the raster. `None` is a stream
     /// that came from [`RowStream::duplicate`], which prepares itself on its way into
     /// a fill: duplicating cannot report the failure that opening the file can.
-    raster: Option<File>,
+    raster: Option<InputReader>,
 }
 
 impl Rows {
     /// The header and the reader positioned at the raster, prepared here when this
     /// stream is a duplicate that has not read anything yet.
-    fn raster(&mut self) -> Result<(Header, &mut File)> {
+    fn raster(&mut self) -> Result<(Header, &mut InputReader)> {
         if self.raster.is_none() {
-            let (header, file) = prepare(&self.path)?;
+            let (header, file) = prepare(&self.source)?;
             self.header = Some(header);
             self.raster = Some(file);
         }
@@ -264,7 +271,7 @@ impl RowStream for Rows {
 
     fn duplicate(&self) -> Box<dyn RowStream> {
         Box::new(Self {
-            path: self.path.clone(),
+            source: self.source.clone(),
             header: None,
             raster: None,
         })
@@ -278,11 +285,12 @@ impl RowStream for Rows {
 /// Returns [`ImgSeqError`] when the file cannot be opened or read.
 #[inline(never)]
 pub fn stream(info: &ImageInfo) -> Result<DecodedImage> {
-    let (header, file) = prepare(&info.path)?;
+    let label = info.label_path();
+    let (header, file) = prepare(&info.source)?;
     if (header.width, header.height) != (info.width, info.height) {
         return Err(ImgSeqError::new(format!(
             "image '{}' changed after probing (was {}x{}, now {}x{})",
-            info.path.display(),
+            label.display(),
             info.width,
             info.height,
             header.width,
@@ -295,7 +303,7 @@ pub fn stream(info: &ImageInfo) -> Result<DecodedImage> {
         format: info.format,
         transform: info.transform,
         pixels: Pixels::Stream(Box::new(Rows {
-            path: info.path.clone(),
+            source: info.source.clone(),
             header: Some(header),
             raster: Some(file),
         })),
@@ -462,13 +470,14 @@ mod tests {
         // The whole file reads, and every shorter prefix is refused: a header that
         // states four pixels is a claim about forty eight bytes.
         assert_eq!(data.len(), 48);
-        prepare(&fixture("alpha-rgba16.ff")).expect("the whole file prepares");
+        prepare(&Source::from_path(fixture("alpha-rgba16.ff"))).expect("the whole file prepares");
         for missing in 1..=32 {
             let path = write_temp(
                 &format!("short-{missing}.ff"),
                 &data[..data.len() - missing],
             );
-            let error = prepare(&path).expect_err("a short file is refused, not handed out short");
+            let error = prepare(&Source::from_path(&path))
+                .expect_err("a short file is refused, not handed out short");
             assert!(
                 error.to_string().contains("where the header states"),
                 "{error}"

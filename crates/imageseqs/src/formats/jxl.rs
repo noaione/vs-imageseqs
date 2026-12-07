@@ -26,8 +26,7 @@
 //! `docs/improvements/11-jxl-direct.md`.
 
 use std::{
-    fs::File,
-    io::{BufRead, BufReader},
+    io::BufRead,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -43,7 +42,7 @@ use jxl::api::{
 
 use crate::{
     color::{Cicp, UNSPECIFIED},
-    decoder::{DecodeTimings, DecodedImage, ImageInfo, Pixels, image_error},
+    decoder::{DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, Source, image_error},
     error::{ImgSeqError, Result},
     pixel::{PixelFormat, Transform, inverse_orientation},
 };
@@ -380,17 +379,18 @@ const fn orientation_of(orientation: JxlOrientation) -> Orientation {
 /// time to ask: a still file is the common case, and one read of a codestream
 /// header is what describing one costs.
 pub fn image_info(
-    path: &Path,
+    source: &Source,
     apply_rotation: bool,
-    file: &mut BufReader<File>,
+    file: &mut InputReader,
 ) -> Result<(ImageInfo, bool)> {
-    let decoder = header_over(file, path)?;
-    let header = Header::read(&decoder, path)?;
+    let label = source.label_path();
+    let decoder = header_over(file, label)?;
+    let header = Header::read(&decoder, label)?;
     Ok((
         ImageInfo {
             route: None,
             subimage: None,
-            path: path.to_path_buf(),
+            source: source.clone(),
             width: header.width,
             height: header.height,
             color_type: header.color_type,
@@ -415,7 +415,7 @@ pub fn image_info(
             },
             format: header
                 .format()
-                .ok_or_else(|| unsupported(header.color_type, path))?,
+                .ok_or_else(|| unsupported(header.color_type, label))?,
         },
         header.animated,
     ))
@@ -425,28 +425,30 @@ pub fn image_info(
 /// through a probe has.
 #[cfg(test)]
 pub fn image_info_at(path: &Path, apply_rotation: bool) -> Result<ImageInfo> {
-    let file = File::open(path).map_err(|error| image_error("open", path, error))?;
-    image_info(path, apply_rotation, &mut BufReader::new(file)).map(|(info, _)| info)
+    let source = Source::from_path(path);
+    let mut reader = source.open_reader()?;
+    image_info(&source, apply_rotation, &mut reader).map(|(info, _)| info)
 }
 
 /// Decodes one jpeg xl image into the interleaved buffer its color type needs.
 #[inline(never)]
 pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
-    let mut opened = open_header(&info.path)?;
-    let header = Header::read(&opened.decoder, &info.path)?;
+    let label = info.label_path();
+    let mut opened = open_header(&info.source)?;
+    let header = Header::read(&opened.decoder, label)?;
     // The format is part of what the frame holds, so a file that changed its
     // depth - which a color type of the same width does not show - is caught
     // here as well.
     let format = header
         .format()
-        .ok_or_else(|| unsupported(header.color_type, &info.path))?;
+        .ok_or_else(|| unsupported(header.color_type, label))?;
     if (header.width, header.height, header.color_type)
         != (info.width, info.height, info.color_type)
         || format != info.format
     {
         return Err(ImgSeqError::new(format!(
             "image '{}' changed after probing (was {was_width}x{was_height} {was:?} {was_format}, now {now_width}x{now_height} {now:?} {now_format})",
-            info.path.display(),
+            label.display(),
             was_width = info.width,
             was_height = info.height,
             was = info.color_type,
@@ -461,8 +463,8 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     opened
         .decoder
         .set_pixel_format(header.pixel_format())
-        .map_err(|error| decode_error(&info.path, error))?;
-    to_frame(&mut opened.decoder, &mut opened.input, &info.path)?;
+        .map_err(|error| decode_error(label, error))?;
+    to_frame(&mut opened.decoder, &mut opened.input, label)?;
 
     let rows = usize::try_from(header.height)
         .map_err(|_| ImgSeqError::new("image height does not fit in memory"))?;
@@ -488,7 +490,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
             &mut pixels,
             rows,
             row_bytes,
-            &info.path,
+            label,
         )?;
     } else {
         // The decoder writes two and four byte samples and wants every row to
@@ -503,7 +505,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
             aligned.bytes(),
             rows,
             row_bytes,
-            &info.path,
+            label,
         )?;
         pixels.copy_from_slice(aligned.bytes());
     }
@@ -529,7 +531,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
 
 /// A file whose header has been read, with its decoder waiting for the frame.
 struct Opened {
-    input: BufReader<File>,
+    input: InputReader,
     decoder: JxlDecoder,
     /// Time the file handle took, which is the two probes below.
     open: Duration,
@@ -538,21 +540,17 @@ struct Opened {
     metadata: Duration,
 }
 
-/// Opens `path` and reads its file header.
-fn open_header(path: &Path) -> Result<Opened> {
+/// Opens `source` and reads its file header.
+fn open_header(source: &Source) -> Result<Opened> {
+    let label = source.label_path();
     let open_started = Instant::now();
-    let file = File::open(path).map_err(|error| image_error("open", path, error))?;
-    // The decoder pulls the file in its own order, and reads ahead only as far
-    // as the buffer holds, so the buffer stays the one `BufReader` comes with:
-    // asking it how much input is left seeks to the end of the file and throws
-    // the buffer away, and a large one would only make that cost more.
-    let mut input = BufReader::new(file);
-    check_signature(&mut input, path)?;
+    let mut input = source.open_reader()?;
+    check_signature(&mut input, label)?;
     let open = open_started.elapsed();
 
     let metadata_started = Instant::now();
     let mut decoder = JxlDecoder::new(JxlDecoderOptions::default());
-    to_image_info(&mut decoder, &mut input, path)?;
+    to_image_info(&mut decoder, &mut input, label)?;
     let metadata = metadata_started.elapsed();
 
     Ok(Opened {
@@ -569,7 +567,7 @@ fn open_header(path: &Path) -> Result<Opened> {
 /// once the header is in -- which is what lets it share the probe's one open
 /// rather than make one whose lifetime is the header's. [`open_header`] is the
 /// decode's form and still owns its reader, because the decode goes on reading.
-fn header_over(file: &mut BufReader<File>, path: &Path) -> Result<JxlDecoder> {
+fn header_over(file: &mut InputReader, path: &Path) -> Result<JxlDecoder> {
     // The signatures are at the front of the file and the decoder is handed the
     // same reader below, so it needs the file from its first byte.
     std::io::Seek::rewind(file).map_err(|error| image_error("open", path, error))?;
@@ -590,7 +588,7 @@ fn header_over(file: &mut BufReader<File>, path: &Path) -> Result<JxlDecoder> {
 ///
 /// Returns [`ImgSeqError`] when the file cannot be opened or its header cannot
 /// be read.
-pub(crate) fn states_animation(file: &mut BufReader<File>, path: &Path) -> Result<bool> {
+pub(crate) fn states_animation(file: &mut InputReader, path: &Path) -> Result<bool> {
     let decoder = header_over(file, path)?;
     Ok(decoder
         .basic_info()
@@ -600,7 +598,7 @@ pub(crate) fn states_animation(file: &mut BufReader<File>, path: &Path) -> Resul
 /// Reads the two signatures a jpeg xl file starts with, without using the bytes
 /// up: the decoder is handed the same reader below and needs the file from its
 /// first byte.
-fn check_signature(input: &mut BufReader<File>, path: &Path) -> Result<()> {
+fn check_signature(input: &mut InputReader, path: &Path) -> Result<()> {
     let leading = input
         .fill_buf()
         .map_err(|error| image_error("read", path, error))?;
@@ -614,11 +612,30 @@ fn check_signature(input: &mut BufReader<File>, path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn process_reader(
+    decoder: &mut JxlDecoder,
+    input: &mut InputReader,
+    buffers: Option<&mut [JxlOutputBuffer<'_>]>,
+    runner: Option<&mut dyn JxlParallelRunner>,
+) -> jxl::error::Result<Event> {
+    match input {
+        InputReader::File(file) => decoder.process(file, buffers, runner),
+        InputReader::Bytes(cursor) => {
+            let pos = usize::try_from(cursor.position()).unwrap_or(usize::MAX);
+            let bytes = cursor.get_ref();
+            let mut slice = bytes.get(pos..).unwrap_or(&[]);
+            let event = decoder.process(&mut slice, buffers, runner)?;
+            let consumed = bytes.get(pos..).map_or(0, |tail| tail.len() - slice.len());
+            cursor.set_position((pos + consumed) as u64);
+            Ok(event)
+        }
+    }
+}
+
 /// Reads the file header of a file whose decoder has just been created.
-fn to_image_info(decoder: &mut JxlDecoder, input: &mut BufReader<File>, path: &Path) -> Result<()> {
+fn to_image_info(decoder: &mut JxlDecoder, input: &mut InputReader, path: &Path) -> Result<()> {
     loop {
-        match decoder
-            .process(input, None, None)
+        match process_reader(decoder, input, None, None)
             .map_err(|error| decode_error(path, error))?
         {
             Event::BasicInfo => return Ok(()),
@@ -640,10 +657,9 @@ fn to_image_info(decoder: &mut JxlDecoder, input: &mut BufReader<File>, path: &P
 }
 
 /// Reads the frame header of a file whose image info has just been read.
-fn to_frame(decoder: &mut JxlDecoder, input: &mut BufReader<File>, path: &Path) -> Result<()> {
+fn to_frame(decoder: &mut JxlDecoder, input: &mut InputReader, path: &Path) -> Result<()> {
     loop {
-        match decoder
-            .process(input, None, None)
+        match process_reader(decoder, input, None, None)
             .map_err(|error| decode_error(path, error))?
         {
             Event::FrameHeader => return Ok(()),
@@ -721,7 +737,7 @@ fn threads() -> usize {
 /// the last answer means the buffer holds the whole picture.
 fn draw(
     decoder: &mut JxlDecoder,
-    input: &mut BufReader<File>,
+    input: &mut InputReader,
     buffer: &mut [u8],
     rows: usize,
     row_bytes: usize,
@@ -730,13 +746,13 @@ fn draw(
     let mut output = JxlOutputBuffer::new(buffer, rows, row_bytes);
     let mut runner = Threads(threads());
     loop {
-        match decoder
-            .process(
-                input,
-                Some(std::slice::from_mut(&mut output)),
-                Some(&mut runner),
-            )
-            .map_err(|error| decode_error(path, error))?
+        match process_reader(
+            decoder,
+            input,
+            Some(std::slice::from_mut(&mut output)),
+            Some(&mut runner),
+        )
+        .map_err(|error| decode_error(path, error))?
         {
             Event::FrameComplete { .. } => return Ok(()),
             Event::NeedMoreInput { .. } => more_input(input, path)?,
@@ -753,7 +769,7 @@ fn draw(
 }
 
 /// Reports a file the decoder asked for more of but has none left to give.
-fn more_input(input: &mut BufReader<File>, path: &Path) -> Result<()> {
+fn more_input(input: &mut InputReader, path: &Path) -> Result<()> {
     if input
         .fill_buf()
         .map_err(|error| image_error("read", path, error))?

@@ -24,11 +24,11 @@
 //!   and `image` read it through the same `icc_profile()` this module calls. A gif
 //!   that carries one therefore still reports `ImgSeqHasICC`.
 
-use std::{fs::File, io::BufReader, path::Path, sync::Arc};
+use std::sync::Arc;
 
 use crate::{
     animation::gif as composite,
-    decoder::{DecodedImage, ImageInfo},
+    decoder::{DecodedImage, ImageInfo, InputReader, Source},
     error::{ImgSeqError, Result},
     formats::identify,
     layout::{ColorType, Orientation, SourceColorType},
@@ -42,35 +42,27 @@ use crate::{
 /// nothing transparent in it still has an alpha clip.
 const COLOR_TYPE: ColorType = ColorType::Rgba8;
 
-/// Whether this module reads `path`.
-#[must_use]
-pub fn owns(path: &Path) -> bool {
-    identify::owns(identify::Format::Gif, path)
-}
-
 /// What a gif states, when this module reads the file.
 ///
 /// # Errors
 ///
 /// Returns [`ImgSeqError`] when the file is one of ours and cannot be read.
 pub fn image_info(
-    path: &Path,
+    source: &Source,
     _apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
-    file: &mut BufReader<File>,
+    file: &mut InputReader,
 ) -> Result<Option<ImageInfo>> {
-    if !route.map_or_else(
-        || owns(path),
-        |saved| saved == crate::formats::identify::Format::Gif,
-    ) {
+    let label = source.label_path();
+    if !identify::route_agrees_source(route, crate::formats::identify::Format::Gif, source) {
         return Ok(None);
     }
-    let (width, height, icc_profile) = composite::screen(file, path)?;
+    let (width, height, icc_profile) = composite::screen(file, label)?;
     let profile = icc_profile.map(Arc::<[u8]>::from);
     Ok(Some(ImageInfo {
         route: None,
         subimage: None,
-        path: path.to_path_buf(),
+        source: source.clone(),
         width,
         height,
         color_type: COLOR_TYPE,
@@ -87,7 +79,7 @@ pub fn image_info(
         format: PixelFormat::from_color_type(COLOR_TYPE).ok_or_else(|| {
             ImgSeqError::new(format!(
                 "image '{}' is described as a colour type with no frame format",
-                path.display()
+                label.display()
             ))
         })?,
     }))
@@ -108,5 +100,5 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     // The compositor qualifies its own errors with the path already, so there is
     // nothing to add here: wrapping them would read "failed to decode image 'x':
     // failed to decode image 'x': ...".
-    composite::still(&info.path, info.transform, info.format)
+    composite::still(&info.source, info.transform, info.format)
 }

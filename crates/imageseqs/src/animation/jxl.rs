@@ -17,17 +17,12 @@
 //! a seek per request on every reopen. For a jpeg xl that cost is the file's own
 //! size, which is small next to the frames it decodes to.
 
-use std::{
-    fs::{self, File},
-    io::BufReader,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 use jxl::api::{Event, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer, VisibleFrameInfo};
 
 use crate::{
-    decoder::{DecodeTimings, DecodedImage, Pixels, image_error},
+    decoder::{DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, image_error},
     error::{ImgSeqError, Result},
     formats::jxl::{Aligned, Header},
 };
@@ -44,12 +39,12 @@ use super::{AnimationDecoder, AnimationSource, Presentation, Rate, SegmentInfo};
 /// Returns [`ImgSeqError`] when the file is an animation whose timeline cannot
 /// be read.
 pub fn segment_info(
-    path: &Path,
-    info: crate::decoder::ImageInfo,
+    info: ImageInfo,
     fps: Rate,
-    file: &mut BufReader<File>,
+    file: &mut InputReader,
     animated: Option<bool>,
 ) -> Result<Option<SegmentInfo>> {
+    let label = info.label_path();
     // A still is the common case and the scan below reads the whole file to find
     // that out. The codestream states it in the header, which the probe read when
     // it described the file, so the answer arrives beside the description and no
@@ -58,14 +53,16 @@ pub fn segment_info(
     // to report, with the words it already had.
     let animated = match animated {
         Some(animated) => animated,
-        None => !matches!(crate::formats::jxl::states_animation(file, path), Ok(false)),
+        None => !matches!(
+            crate::formats::jxl::states_animation(file, label),
+            Ok(false)
+        ),
     };
     if !animated {
         return Ok(None);
     }
-    let bytes =
-        Arc::<[u8]>::from(fs::read(path).map_err(|error| image_error("open", path, error))?);
-    let scanned = match scan(&bytes, path)? {
+    let bytes = info.source.read_all()?;
+    let scanned = match scan(&bytes, label)? {
         Some(scanned) => scanned,
         None => return Ok(None),
     };
@@ -84,7 +81,7 @@ pub fn segment_info(
     if rate.num <= 0 || rate.den <= 0 {
         return Err(ImgSeqError::new(format!(
             "animated image '{}' states an unusable timescale {}/{}",
-            path.display(),
+            label.display(),
             timescale.0,
             timescale.1
         )));
@@ -99,13 +96,13 @@ pub fn segment_info(
         timestamp = timestamp
             .checked_add(i64::from(frame.duration_ticks))
             .ok_or_else(|| {
-                ImgSeqError::new(format!("the timeline of '{}' overflows", path.display()))
+                ImgSeqError::new(format!("the timeline of '{}' overflows", label.display()))
             })?;
     }
 
     let source = Arc::new(AnimationSource::new(
-        path.to_path_buf(),
-        Box::new(JxlSource::new(path, bytes, frames, header)),
+        info.source.clone(),
+        Box::new(JxlSource::new(label, bytes, frames, header)),
     ));
     Ok(Some(SegmentInfo {
         info,
@@ -179,7 +176,7 @@ fn scan(bytes: &[u8], path: &Path) -> Result<Option<Scan>> {
 
 /// One jpeg xl presentation, rendered from the frame's own checkpoint.
 struct JxlSource {
-    path: PathBuf,
+    path: std::path::PathBuf,
     bytes: Arc<[u8]>,
     frames: Vec<VisibleFrameInfo>,
     /// What the codestream states, read once while the file was scanned.

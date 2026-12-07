@@ -22,12 +22,11 @@
 
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
     sync::{Arc, Mutex},
 };
 
 use crate::{
-    decoder::{DecodedImage, ImageInfo},
+    decoder::{DecodedImage, ImageInfo, Source},
     error::{ImgSeqError, Result},
 };
 
@@ -188,13 +187,13 @@ impl Segment {
         if presentations.is_empty() {
             return Err(ImgSeqError::new(format!(
                 "animated image '{}' states no frames",
-                info.path.display()
+                info.label_path().display()
             )));
         }
         if rate.num <= 0 || rate.den <= 0 || fps.num <= 0 || fps.den <= 0 {
             return Err(ImgSeqError::new(format!(
                 "animated image '{}' states an invalid rate {}/{}",
-                info.path.display(),
+                info.label_path().display(),
                 rate.num,
                 rate.den
             )));
@@ -225,7 +224,7 @@ impl Segment {
         let zero_delay = i64::try_from(one_tick).map_err(|_| {
             ImgSeqError::new(format!(
                 "the delay of a zero-delay frame of '{}' does not fit this build",
-                info.path.display()
+                info.label_path().display()
             ))
         })?;
 
@@ -270,7 +269,7 @@ impl Segment {
         let count = usize::try_from(frames).map_err(|_| {
             ImgSeqError::new(format!(
                 "animated image '{}' expands to more frames than this build can count",
-                info.path.display()
+                info.label_path().display()
             ))
         })?;
 
@@ -354,7 +353,7 @@ impl Segment {
             .ok_or_else(|| {
                 ImgSeqError::new(format!(
                     "output frame {frame} is before the first presentation of '{}'",
-                    self.info.path.display()
+                    self.info.label_path().display()
                 ))
             })?;
         // The answer has to be one of the file's own pictures, and the timeline
@@ -508,7 +507,7 @@ pub trait AnimationDecoder: Send {
 /// replaying it twice. Workers on different files hold different mutexes and
 /// still decode concurrently.
 pub struct AnimationSource {
-    path: PathBuf,
+    source: Source,
     cursor: Mutex<Cursor>,
 }
 
@@ -537,9 +536,9 @@ struct Cursor {
 
 impl AnimationSource {
     #[must_use]
-    pub fn new(path: PathBuf, decoder: Box<dyn AnimationDecoder>) -> Self {
+    pub fn new(source: Source, decoder: Box<dyn AnimationDecoder>) -> Self {
         Self {
-            path,
+            source,
             cursor: Mutex::new(Cursor {
                 decoder,
                 next: 0,
@@ -586,7 +585,7 @@ impl AnimationSource {
         cursor.cached.get(&index).cloned().ok_or_else(|| {
             ImgSeqError::new(format!(
                 "animated image '{}' holds no presentation {index}",
-                self.path.display()
+                self.source.label_path().display()
             ))
         })
     }
@@ -618,7 +617,7 @@ impl std::fmt::Debug for AnimationSource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("AnimationSource")
-            .field("path", &self.path)
+            .field("source", &self.source)
             .finish_non_exhaustive()
     }
 }
@@ -631,7 +630,7 @@ impl std::fmt::Debug for AnimationSource {
 fn timeline_overflow(info: &ImageInfo) -> ImgSeqError {
     ImgSeqError::new(format!(
         "the timeline of '{}' overflows",
-        info.path.display()
+        info.label_path().display()
     ))
 }
 
@@ -654,17 +653,17 @@ fn ceil_div(numerator: i128, denominator: i128) -> i128 {
 #[cfg(test)]
 mod tests {
     use super::{AnimationSource, Presentation, Rate, Segment, SegmentTable};
-    use crate::decoder::ImageInfo;
+    use crate::decoder::{ImageInfo, Source};
     use crate::layout::{ColorType, Orientation, SourceColorType};
     use crate::pixel::{PixelFormat, Transform};
-    use std::path::PathBuf;
+    use std::path::Path;
 
     /// A segment record without a decoder, for the timeline tests.
     fn info(name: &str) -> ImageInfo {
         ImageInfo {
             route: None,
             subimage: None,
-            path: PathBuf::from(name),
+            source: Source::from_path(name),
             width: 4,
             height: 4,
             color_type: ColorType::Rgba8,
@@ -702,7 +701,7 @@ mod tests {
                 duration: Some(duration),
             })
             .collect();
-        let source = AnimationSource::new(PathBuf::from("a.gif"), Box::new(NoDecoder));
+        let source = AnimationSource::new(Source::from_path("a.gif"), Box::new(NoDecoder));
         Segment::animated(
             info("a.gif"),
             Rate::new(rate.0, rate.1),
@@ -924,7 +923,7 @@ mod tests {
             timestamp: 0,
             duration: Some(1),
         };
-        let source = AnimationSource::new(PathBuf::from("a.apng"), Box::new(NoDecoder));
+        let source = AnimationSource::new(Source::from_path("a.apng"), Box::new(NoDecoder));
         let segment = Segment::animated(
             info("a.apng"),
             Rate::new(3, 1),
@@ -949,20 +948,20 @@ mod tests {
         .expect("the table is valid");
         assert_eq!(table.len(), 6);
         assert_eq!(
-            table.segment_of(0).unwrap().info.path,
-            PathBuf::from("first.png")
+            table.segment_of(0).unwrap().info.path(),
+            Some(Path::new("first.png"))
         );
         assert_eq!(
-            table.segment_of(1).unwrap().info.path,
-            PathBuf::from("a.gif")
+            table.segment_of(1).unwrap().info.path(),
+            Some(Path::new("a.gif"))
         );
         assert_eq!(
-            table.segment_of(4).unwrap().info.path,
-            PathBuf::from("a.gif")
+            table.segment_of(4).unwrap().info.path(),
+            Some(Path::new("a.gif"))
         );
         assert_eq!(
-            table.segment_of(5).unwrap().info.path,
-            PathBuf::from("last.png")
+            table.segment_of(5).unwrap().info.path(),
+            Some(Path::new("last.png"))
         );
         let resolved = table.resolve(3).unwrap();
         assert_eq!(resolved.file, 1);

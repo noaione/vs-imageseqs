@@ -22,13 +22,15 @@
 //! in bit 1 and the disposal in bit 0, which [`Frame::of`] now says explicitly.
 
 use std::{
-    fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    io::{Read, Seek, SeekFrom},
+    path::Path,
 };
 
 use crate::{
-    decoder::{DecodeTimings, DecodedImage, Pixels, image_error},
+    decoder::{
+        DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, Source as ImageSource,
+        image_error,
+    },
     error::{ImgSeqError, Result},
     layout::ColorType,
     pixel::{PixelFormat, Transform},
@@ -75,7 +77,7 @@ fn is_container(data: &[u8]) -> bool {
 ///
 /// Returns [`ImgSeqError`] when the container is a webp that cannot be read.
 pub fn first_picture(
-    path: &Path,
+    image_source: &ImageSource,
     data: &[u8],
     transform: Transform,
     format: PixelFormat,
@@ -83,10 +85,10 @@ pub fn first_picture(
     if !is_container(data) {
         return Ok(None);
     }
-    let Some(animation) = parse(data, path)? else {
+    let Some(animation) = parse(data, image_source.label_path())? else {
         return Ok(None);
     };
-    let mut source = Source::new(path, &animation, transform, format);
+    let mut source = Source::new(image_source, &animation, transform, format);
     source.presentation(0).map(Some)
 }
 
@@ -304,18 +306,18 @@ const RATE: Rate = Rate::new(1_000_000, 1);
 ///
 /// Returns [`ImgSeqError`] when the container cannot be read.
 pub fn segment_info(
-    path: &Path,
-    info: crate::decoder::ImageInfo,
+    info: ImageInfo,
     fps: Rate,
-    file: &mut BufReader<File>,
+    file: &mut InputReader,
 ) -> Result<Option<SegmentInfo>> {
+    let label = info.label_path();
     // A still is the common case, and the walk below reads the whole file to
     // find that out. The container states it in the flags of its `VP8X` header,
     // so a file that cannot be animated never reaches the walk.
     if !header_states_animation(file)? {
         return Ok(None);
     }
-    let Some(animation) = walk(file, path)? else {
+    let Some(animation) = walk(file, label)? else {
         return Ok(None);
     };
     if !animation.is_animated() {
@@ -332,13 +334,18 @@ pub fn segment_info(
             duration: Some(duration),
         });
         timestamp = timestamp.checked_add(duration).ok_or_else(|| {
-            ImgSeqError::new(format!("the timeline of '{}' overflows", path.display()))
+            ImgSeqError::new(format!("the timeline of '{}' overflows", label.display()))
         })?;
     }
 
     let source = std::sync::Arc::new(AnimationSource::new(
-        path.to_path_buf(),
-        Box::new(Source::new(path, &animation, info.transform, info.format)),
+        info.source.clone(),
+        Box::new(Source::new(
+            &info.source,
+            &animation,
+            info.transform,
+            info.format,
+        )),
     ));
     Ok(Some(SegmentInfo {
         info,
@@ -351,7 +358,7 @@ pub fn segment_info(
 
 /// One pass over the container, which is what a source keeps per request.
 struct Source {
-    path: PathBuf,
+    image_source: ImageSource,
     /// What the container states, kept so a decode needs no second walk.
     animation: Animation,
     transform: crate::pixel::Transform,
@@ -362,13 +369,13 @@ struct Source {
 
 impl Source {
     fn new(
-        path: &Path,
+        image_source: &ImageSource,
         animation: &Animation,
         transform: crate::pixel::Transform,
         format: PixelFormat,
     ) -> Self {
         Self {
-            path: path.to_path_buf(),
+            image_source: image_source.clone(),
             canvas: Canvas::new(animation.width, animation.height),
             animation: animation.clone(),
             transform,
@@ -388,31 +395,27 @@ impl Source {
         if index < self.next {
             self.restart();
         }
+        let label = self.image_source.label_path();
         // The bytes are read once for the whole pass rather than once per
         // frame: a frame's payload is addressed by offset into this file.
-        let data =
-            std::fs::read(&self.path).map_err(|error| image_error("open", &self.path, error))?;
+        let data = self.image_source.read_all()?;
         while self.next <= index {
             let Some(frame) = self.animation.frames.get(self.next) else {
                 return Err(ImgSeqError::new(format!(
                     "animated image '{}' holds no presentation {index}",
-                    self.path.display()
+                    label.display()
                 )));
             };
             let payload = data.get(frame.payload.clone()).ok_or_else(|| {
-                image_error(
-                    "decode",
-                    &self.path,
-                    "a frame runs past the end of the file",
-                )
+                image_error("decode", label, "a frame runs past the end of the file")
             })?;
             let (width, height, pixels) =
                 crate::formats::webp::decode_rectangle(payload, frame.width, frame.height)
-                    .map_err(|error| image_error("decode", &self.path, error))?;
+                    .map_err(|error| image_error("decode", label, error))?;
             if (width, height) != (frame.width, frame.height) {
                 return Err(ImgSeqError::new(format!(
                     "animated image '{}' states a {}x{} frame that decodes as {width}x{height}",
-                    self.path.display(),
+                    label.display(),
                     frame.width,
                     frame.height
                 )));
@@ -468,7 +471,7 @@ impl AnimationDecoder for Source {
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read or its container is
 /// malformed.
-pub fn walk(file: &mut BufReader<File>, path: &Path) -> Result<Option<Animation>> {
+pub fn walk(file: &mut InputReader, path: &Path) -> Result<Option<Animation>> {
     let data = read_whole(file, path)?;
     parse(&data, path)
 }
@@ -477,7 +480,7 @@ pub fn walk(file: &mut BufReader<File>, path: &Path) -> Result<Option<Animation>
 ///
 /// The header check above leaves the reader partway into the file, so the whole
 /// read starts over rather than continuing from wherever that stopped.
-fn read_whole(file: &mut BufReader<File>, path: &Path) -> Result<Vec<u8>> {
+fn read_whole(file: &mut InputReader, path: &Path) -> Result<Vec<u8>> {
     file.seek(SeekFrom::Start(0))
         .map_err(|error| image_error("open", path, error))?;
     let mut data = Vec::new();
@@ -497,7 +500,7 @@ fn read_whole(file: &mut BufReader<File>, path: &Path) -> Result<Vec<u8>> {
 /// Anything else -- a chunk order the format does not write, a header too short
 /// to read -- answers `true`, which leaves the refusal to [`walk`], the same walk
 /// that made it before this check existed.
-fn header_states_animation(file: &mut BufReader<File>) -> Result<bool> {
+fn header_states_animation(file: &mut InputReader) -> Result<bool> {
     let mut riff = [0; 12];
     let mut header = [0; CHUNK_HEADER];
     if file.read_exact(&mut riff).is_err() || !is_container(&riff) {
@@ -1055,7 +1058,7 @@ mod tests {
     #[test]
     fn a_file_that_is_not_a_container_is_declined() {
         let declined = first_picture(
-            Path::new("not-a-webp.png"),
+            &ImageSource::from_path("not-a-webp.png"),
             b"not a webp image",
             Transform::IDENTITY,
             PixelFormat::Rgb8,
@@ -1098,18 +1101,18 @@ mod tests {
     /// The header check through an open of its own, which is what a probe does
     /// with the reader it already holds.
     fn header_states(path: &Path) -> Result<bool> {
-        let file = File::open(path).map_err(|error| image_error("open", path, error))?;
-        header_states_animation(&mut BufReader::new(file))
+        let mut reader = ImageSource::from_path(path).open_reader()?;
+        header_states_animation(&mut reader)
     }
 
     /// The walk through an open of its own, for the same reason.
     fn walk_file(path: &Path) -> Result<Option<Animation>> {
-        let file = File::open(path).map_err(|error| image_error("open", path, error))?;
-        walk(&mut BufReader::new(file), path)
+        let mut reader = ImageSource::from_path(path).open_reader()?;
+        walk(&mut reader, path)
     }
 
     /// Writes bytes to a temp file named for this test process.
-    fn write_temp(name: &str, bytes: &[u8]) -> PathBuf {
+    fn write_temp(name: &str, bytes: &[u8]) -> std::path::PathBuf {
         let path =
             std::env::temp_dir().join(format!("imgseqs-webp-anim-{}-{name}", std::process::id()));
         std::fs::write(&path, bytes).expect("a writable image");

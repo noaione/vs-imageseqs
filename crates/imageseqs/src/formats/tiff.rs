@@ -45,11 +45,13 @@
 //!
 //! [`BufferLayoutPreference`]: tiff::decoder::BufferLayoutPreference
 
-use std::{fs::File, io::BufReader, path::Path};
+use std::path::Path;
 
 use crate::{
     color::Cicp,
-    decoder::{DecodeTimings, DecodedImage, Demand, ImageInfo, Pixels, image_error},
+    decoder::{
+        DecodeTimings, DecodedImage, Demand, ImageInfo, InputReader, Pixels, Source, image_error,
+    },
     error::{ImgSeqError, Result},
     layout::{ColorType, Orientation, SourceColorType},
     pixel::{Palette, PaletteFormat, PixelFormat, Transform, cmyk_to_rgb_interleaved},
@@ -852,29 +854,31 @@ fn format(layout: &Layout) -> PixelFormat {
 ///
 /// Returns [`ImgSeqError`] when the file is one of ours and cannot be read.
 pub fn image_info(
-    path: &Path,
+    source: &Source,
     apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
-    file: &mut BufReader<File>,
+    file: &mut InputReader,
 ) -> Result<Option<ImageInfo>> {
-    if !route.map_or_else(
-        || owns(path),
-        |saved| saved == crate::formats::identify::Format::Tiff,
+    let label = source.label_path();
+    if !crate::formats::identify::route_agrees_source(
+        route,
+        crate::formats::identify::Format::Tiff,
+        source,
     ) {
         return Ok(None);
     }
     // The file itself, not a header buffer: a tiff's IFD can sit anywhere in the
     // file and the crate seeks to it, so a truncated head reads as "failed to
-    // fill whole buffer". Handing it the file means the crate reads only the
+    // fill whole buffer". Handing it the reader means the crate reads only the
     // directory and the tags it needs, which is less work than a whole-file read
     // and less than this module could work out for itself.
     use std::io::{Read, Seek};
     file.rewind()
-        .map_err(|error| image_error("open", path, error))?;
+        .map_err(|error| image_error("open", label, error))?;
     let mut signature = [0u8; 4];
     let _ = file.read(&mut signature);
     file.rewind()
-        .map_err(|error| image_error("open", path, error))?;
+        .map_err(|error| image_error("open", label, error))?;
     // The signature is what decides, not the extension, so a `.tiff` that is
     // not one is declined rather than refused.
     // The central table, not a second copy of it: this gate accepted only the
@@ -888,11 +892,11 @@ pub fn image_info(
     }
 
     let mut decoder = tiff::decoder::Decoder::new(&mut *file)
-        .map_err(|error| image_error("identify", path, error))?;
+        .map_err(|error| image_error("identify", label, error))?;
     let (width, height) = decoder
         .dimensions()
-        .map_err(|error| image_error("identify", path, error))?;
-    let layout = layout_of(&mut decoder, path, "identify")?;
+        .map_err(|error| image_error("identify", label, error))?;
+    let layout = layout_of(&mut decoder, label, "identify")?;
     if width == 0 || height == 0 {
         return Err(ImgSeqError::new("the header states no pixels"));
     }
@@ -930,7 +934,7 @@ pub fn image_info(
     Ok(Some(ImageInfo {
         route: None,
         subimage: None,
-        path: path.to_path_buf(),
+        source: source.clone(),
         width,
         height,
         color_type: layout.color_type,
@@ -957,8 +961,9 @@ pub fn image_info_at(
     apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
 ) -> Result<Option<ImageInfo>> {
-    let file = File::open(path).map_err(|error| image_error("open", path, error))?;
-    image_info(path, apply_rotation, route, &mut BufReader::new(file))
+    let source = Source::from_path(path);
+    let mut reader = source.open_reader()?;
+    image_info(&source, apply_rotation, route, &mut reader)
 }
 
 /// Decodes a tiff into one interleaved buffer.
@@ -968,20 +973,21 @@ pub fn image_info_at(
 /// Returns [`ImgSeqError`] when the file cannot be read or is malformed.
 #[inline(never)]
 pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
+    let label = info.label_path();
     let open_started = std::time::Instant::now();
-    let data = std::fs::read(&info.path).map_err(|error| image_error("open", &info.path, error))?;
+    let data = info.source.read_all()?;
     let open = open_started.elapsed();
 
-    let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(&data))
-        .map_err(|error| image_error("decode", &info.path, error))?;
+    let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(&*data))
+        .map_err(|error| image_error("decode", label, error))?;
     let (width, height) = decoder
         .dimensions()
-        .map_err(|error| image_error("decode", &info.path, error))?;
-    let layout = layout_of(&mut decoder, &info.path, "decode")?;
+        .map_err(|error| image_error("decode", label, error))?;
+    let layout = layout_of(&mut decoder, label, "decode")?;
     if (width, height) != (info.width, info.height) {
         return Err(ImgSeqError::new(format!(
             "image '{}' changed after probing (was {}x{}, now {}x{})",
-            info.path.display(),
+            label.display(),
             info.width,
             info.height,
             width,
@@ -995,8 +1001,8 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     // A page whose coefficients name no matrix VapourSynth can name is converted
     // to rgb here, because a frame of planes nothing can label is of no use.
     if let (Some((horiz, vert)), None) = (layout.ycbcr, layout.cicp) {
-        let planes = ycbcr_planes(&mut decoder, &data, &info.path, width, height, horiz, vert)?;
-        let coefficients = tag_fractions(&mut decoder, 529, &info.path, "decode")?;
+        let planes = ycbcr_planes(&mut decoder, &data, label, width, height, horiz, vert)?;
+        let coefficients = tag_fractions(&mut decoder, 529, label, "decode")?;
         let buffer = ycbcr_to_rgb(
             &planes,
             width as usize,
@@ -1023,7 +1029,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         });
     }
     if let Some((horiz, vert)) = layout.ycbcr {
-        let planes = ycbcr_planes(&mut decoder, &data, &info.path, width, height, horiz, vert)?;
+        let planes = ycbcr_planes(&mut decoder, &data, label, width, height, horiz, vert)?;
         return Ok(DecodedImage {
             width,
             height,
@@ -1048,7 +1054,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         && demand.preserve_palette
         && bits <= 8
     {
-        let pixels = palette_indexed(&mut decoder, &data, &info.path, width, height, bits)?;
+        let pixels = palette_indexed(&mut decoder, &data, label, width, height, bits)?;
         let read = read_started.elapsed();
         return Ok(DecodedImage {
             width,
@@ -1065,16 +1071,9 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         });
     }
     let mut buffer = if let Some(bits) = layout.palette {
-        palette_buffer(&mut decoder, &data, &info.path, width, height, bits)?
+        palette_buffer(&mut decoder, &data, label, width, height, bits)?
     } else if compression_of(&mut decoder) == WEBP_COMPRESSION {
-        webp_buffer(
-            &mut decoder,
-            &data,
-            &info.path,
-            width,
-            height,
-            layout.channels,
-        )?
+        webp_buffer(&mut decoder, &data, label, width, height, layout.channels)?
     } else {
         // Every plane, not the first one: see the note at the head of the file.
         let mut result = match (layout.sample_bytes, layout.float) {
@@ -1084,7 +1083,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         };
         let preference = decoder
             .read_image_to_buffer(&mut result)
-            .map_err(|error| image_error("decode", &info.path, error))?;
+            .map_err(|error| image_error("decode", label, error))?;
         let expected = (width as usize) * (height as usize) * layout.channels;
         let result = match layout.narrow {
             None => result,
@@ -1094,11 +1093,11 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
                 width,
                 height,
                 preference.row_stride.map_or(0, std::num::NonZeroUsize::get),
-                &info.path,
+                label,
             )?,
         };
         let mut buffer = to_bytes(result, &layout, expected)
-            .map_err(|error| image_error("decode", &info.path, error))?;
+            .map_err(|error| image_error("decode", label, error))?;
         if preference.planes > 1 {
             let stride = preference
                 .plane_stride
@@ -1115,7 +1114,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
             // channel file are not three channels and still take that route.
             if layout.channels == 3 && !layout.separated {
                 let in_place = planes_in_place(&buffer, &layout, stride, height)
-                    .map_err(|error| image_error("decode", &info.path, error))?;
+                    .map_err(|error| image_error("decode", label, error))?;
                 return Ok(DecodedImage {
                     width,
                     height,
@@ -1140,7 +1139,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
             // This is the step that separates a correct picture from one of the
             // right size.
             buffer = interleave(&buffer, &layout, stride)
-                .map_err(|error| image_error("decode", &info.path, error))?;
+                .map_err(|error| image_error("decode", label, error))?;
         }
         buffer
     };
@@ -1153,7 +1152,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         }
     } else if layout.separated {
         buffer = inks_to_channels(&buffer, &layout)
-            .map_err(|error| image_error("decode", &info.path, error))?;
+            .map_err(|error| image_error("decode", label, error))?;
         layout.color_type
     } else {
         layout.color_type
